@@ -23,6 +23,7 @@ from std_msgs.msg import Int32
 from rcl_interfaces.srv import SetParameters
 import threading
 import sys
+import os
 import argparse
 from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
 
@@ -103,6 +104,8 @@ class Nav2WaypointManager(Node):
         # レベル方式で出し続け、途絶えると obstacle_monitor 側で normal に戻る.
         self.zone_pub = self.create_publisher(String, '/wizurg/obstacle_zone', 10)
         self.zone_attribute = None  # 検出範囲を決める属性 (最後に到着したウェイポイントの属性)
+        self.zone_file_mtime = None  # 個別の検出範囲 (zone_*) を読み直すためのファイルの更新時刻
+        self.zone_reload_check = 0.0
         self.skip_command_sub = self.create_subscription(Empty, '/skip_waypoint', self.skip_command_callback, 10)
         # wait 属性のウェイポイントで停止中に受け取ると、停止を解除して次のウェイポイントへ進む
         self.start_waypoint_sub = self.create_subscription(Empty, '/start_waypoint', self.start_waypoint_callback, 10)
@@ -155,6 +158,7 @@ class Nav2WaypointManager(Node):
                     self.attributes.append(attribute)
 
             self.get_logger().info(f"Loaded {len(self.waypoints)} waypoints from {self.filename}")
+            self.zone_file_mtime = os.path.getmtime(self.filename)
         except FileNotFoundError:
             self.get_logger().warn(f"Waypoint file {self.filename} not found. Creating a new one.")
             self.save_waypoints_to_json()
@@ -457,8 +461,49 @@ class Nav2WaypointManager(Node):
     ZONE_FIELDS = (
         'stop_distance', 'stop_distance_back', 'path_clearance_left', 'path_clearance_right',
         'min_blocking_cells', 'deadband_left_ratio', 'deadband_right_ratio', 'costmap_margin',
-        'lookahead', 'lookbehind',
+        'lookahead', 'lookbehind', 'avoid', 'avoid_wait',
     )
+
+    def reload_zone_overrides(self):
+        """ウェイポイントファイルが書き換えられていたら、個別の検出範囲 (zone_*) だけを読み直す.
+        GUI の障害物検出設定で保存した個別設定を、走行中にも次の周期から反映するため.
+        位置・属性の種類などは読み直さない (走行中に変わると到着判定がずれるため)."""
+        try:
+            mtime = os.path.getmtime(self.filename)
+        except OSError:
+            return
+        if self.zone_file_mtime is None:
+            self.zone_file_mtime = mtime
+            return
+        if mtime == self.zone_file_mtime:
+            return
+        try:
+            with open(self.filename, 'r') as f:
+                data = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            return  # 書き込み途中などで読めないときは次の周期に読み直す
+        self.zone_file_mtime = mtime
+        if not isinstance(data, list) or len(data) != len(self.attributes):
+            self.get_logger().warn(
+                "ウェイポイントファイルの個数が変わったため、個別の検出範囲は読み直しません (再起動で反映)")
+            return
+        changed = 0
+        for attr, item in zip(self.attributes, data):
+            new_attr = item[2] if isinstance(item, list) and len(item) > 2 else {}
+            if isinstance(new_attr, list):
+                new_attr = new_attr[0] if new_attr else {}
+            if not isinstance(new_attr, dict):
+                new_attr = {}
+            old = {k: v for k, v in attr.items() if k.startswith('zone_')}
+            new = {k: v for k, v in new_attr.items() if k.startswith('zone_')}
+            if old != new:
+                for k in old:
+                    attr.pop(k, None)
+                attr.update(new)  # zone_attribute は同じ dict なので、走行中の区間にもそのまま効く
+                changed += 1
+        if changed:
+            self.get_logger().info(
+                f"個別の検出範囲を読み直しました ({changed} 個). 現在の区間: {self.zone_request()}")
 
     def zone_request(self):
         """obstacle_monitor に送る検出範囲の指令 ("<属性>;<項目>=<値>;...")"""
@@ -477,6 +522,10 @@ class Nav2WaypointManager(Node):
     def main_loop(self):
         """メインループ (カスタムの到着判定ロジックを実行)"""
         self.callback_behavior_timer()
+        now = time.monotonic()
+        if now - self.zone_reload_check >= 1.0:
+            self.zone_reload_check = now
+            self.reload_zone_overrides()
         # wait で止まっている間も出し続ける (止まっている間の検出範囲もその区間の属性で決まる)
         self.zone_pub.publish(String(data=self.zone_request()))
 
