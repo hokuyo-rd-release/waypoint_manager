@@ -25,7 +25,17 @@ import threading
 import sys
 import os
 import argparse
-from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
+from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy, qos_profile_sensor_data
+from sensor_msgs.msg import PointCloud2
+from nav2_msgs.srv import ClearEntireCostmap
+from nav_msgs.msg import OccupancyGrid, GridCells
+import numpy as np
+try:
+    from src.initial_motion import InitialMotionPlanner, CostmapEscapePlanner
+    from src import initial_motion_viz
+except ImportError:  # src/ を直接実行したとき
+    from initial_motion import InitialMotionPlanner, CostmapEscapePlanner
+    import initial_motion_viz
 
 # lifetime=0 (無期限) を vizanti が即期限切れとして扱うため、十分長い有限値を使う
 MARKER_LIFETIME = DurationMsg(sec=86400)
@@ -57,6 +67,39 @@ class Nav2WaypointManager(Node):
         self.cmd_vel_topic = self.declare_parameter("cmd_vel_topic", "/cmd_vel").value
         self.initialize_cmd_vel_linear_x = self.declare_parameter("initialize_cmd_vel_linear_x", 0.3).value
         self.initialize_radius = self.declare_parameter("initialize_radius", 3.0).value
+        # gnss-lio-switch 初期化中の動き方
+        #   avoid   : 3D 点群だけを見て障害物を避けながら進む (地図・costmap は使わない. 既定)
+        #   straight: 従来どおり initialize_cmd_vel_linear_x で直進するだけ
+        self.initialize_mode = self.declare_parameter("initialize_mode", "avoid").value
+        self.init_cloud_topic = self.declare_parameter("initialize_cloud_topic", "/hokuyo3d/hokuyo_cloud2").value
+        self.init_base_frame = self.declare_parameter("initialize_base_frame", "base_link").value
+        # 見えなくなった (真横・後ろの) 点を覚えておく座標系と時間. 初期化中の map は LIO のオドメトリそのままで
+        # 向きは当てにならないが連続はしているため、数秒の記憶には使える. 自己位置が飛んだら記憶を捨てる
+        self.init_memory_frame = self.declare_parameter("initialize_memory_frame", "map").value
+        self.init_memory_time = self.declare_parameter("initialize_memory_time", 10.0).value
+        self.init_ground_z = self.declare_parameter("initialize_ground_z", -0.068).value
+        self.init_min_obstacle_height = self.declare_parameter("initialize_min_obstacle_height", 0.10).value
+        self.init_max_obstacle_height = self.declare_parameter("initialize_max_obstacle_height", 1.5).value
+        self.init_max_range = self.declare_parameter("initialize_max_range", 6.0).value
+        # センサからの水平距離がこれ未満の点は捨てる (obstacle_monitor の min_range と同じ).
+        # 反射が返らなかった点は (0, 0, 0) で入ってくるため、捨てないとセンサの位置に障害物があることになる
+        self.init_min_range = self.declare_parameter("initialize_min_range", 0.3).value
+        # 障害物から左右に空けたい幅 [m]. 初期化後に車体が costmap の膨張域にかからないように
+        self.init_side_margin = self.declare_parameter("initialize_side_margin", 0.4).value
+        self.init_stop_distance = self.declare_parameter("initialize_stop_distance", 0.6).value
+        self.init_slow_distance = self.declare_parameter("initialize_slow_distance", 2.0).value
+        self.init_max_angular = self.declare_parameter("initialize_max_angular", 0.4).value
+        self.init_footprint = self.declare_parameter(
+            "initialize_footprint", [-0.535, 0.195, 0.29]).value  # [後端 x, 前端 x, 半幅] (base_link 基準)
+        # 初期化が終わったら、初期化中に溜まった (位置のずれた) 障害物を消してから走り出す
+        self.init_clear_costmaps = self.declare_parameter("initialize_clear_costmaps", True).value
+        # 初期化が終わったら global_costmap で動けない位置か確かめ、そうなら旋回・前進で抜け出す
+        self.init_escape_costmap = self.declare_parameter("initialize_escape_costmap", True).value
+        self.init_costmap_topic = self.declare_parameter("initialize_costmap_topic", "/global_costmap/costmap").value
+        self.init_costmap_wait = self.declare_parameter("initialize_costmap_wait", 5.0).value  # [s]
+        self.init_footprint_padding = self.declare_parameter("initialize_footprint_padding", 0.1).value  # nav2 と同じ
+        self.init_escape_speed = self.declare_parameter("initialize_escape_speed", 0.15).value  # [m/s]
+        self.init_escape_max_distance = self.declare_parameter("initialize_escape_max_distance", 2.0).value  # [m]
 
         self.waypoints = []
         self.attributes = []
@@ -101,6 +144,17 @@ class Nav2WaypointManager(Node):
 
         self.odometry_switch_type_sub = self.create_subscription(String, '/rsf/rsf_odom_type', self.odometry_switch_type_callback, 10)
         self.initialize_cmdvel_pub = self.create_publisher(Twist, self.cmd_vel_topic, 10)
+        # obstacle_monitor の障害物の記憶を消す (gnss-lio-switch の初期化が終わったとき)
+        self.obstacle_memory_clear_pub = self.create_publisher(Empty, '/obstacle_monitor/clear_memory', 10)
+        self.init_cloud_sub = None
+        # 初期動作の様子 (RViz の MarkerArray. 中身は initial_motion_viz.py)
+        self.init_marker_pub = self.create_publisher(MarkerArray, '/initial_motion/markers', 10)
+        # vizanti 用 (vizanti は LINE_LIST / POINTS を描けないため、描ける形に直したものと GridCells を別に出す)
+        self.init_marker_2d_pub = self.create_publisher(MarkerArray, '/initial_motion/markers_2d', 10)
+        self.init_points_cells_pub = self.create_publisher(GridCells, '/initial_motion/points_cells', 10)
+        self.init_lethal_cells_pub = self.create_publisher(GridCells, '/initial_motion/lethal_cells', 10)
+        self._escape_viz = None
+        self._escape_viz_time = 0.0
         self.stop_command_pub = self.create_publisher(Empty, '/wizurg/stop_cmd_vel', 10)
         self.start_command_pub = self.create_publisher(Empty, '/wizurg/start_cmd_vel', 10)
         self.slow_command_pub = self.create_publisher(Float32, '/wizurg/slow_cmd_vel', 10)
@@ -307,31 +361,43 @@ class Nav2WaypointManager(Node):
         if self.use_gnss_switch_flg:
             start_time = self.get_clock().now()
             timeout_sec = 50.0
+            avoid = self.initialize_mode == "avoid"
+            if avoid:
+                self.start_initial_motion()
             while self.odometry_switch_type == "LIO raw":
                 # タイムアウトチェック
                 elapsed_time = (self.get_clock().now() - start_time).nanoseconds / 1e9
                 if elapsed_time > timeout_sec:
                     self.get_logger().error(f"Timeout: Odometry switch type did not become stable within {timeout_sec} seconds. Shutting down.")
+                    self.initialize_cmdvel_pub.publish(Twist())
                     self.error_flag.set()
                     self.shutdown_flag.set()
                     return
 
                 msg = Twist()
-                
-                ############################## 初期動作 選択 ##############################
-                msg.linear.x = self.initialize_cmd_vel_linear_x # 初期動作1. 前進
-                msg.angular.z = 0.0
-                # msg.angular.z = msg.linear.x / self.initialize_radius # 初期動作1 + 初期動作2. ゆっくり旋回
-                #########################################################################
-                
+                status = ""
+                if avoid:
+                    # 点群を見て障害物を避けながら進む (0.1 秒ごとに決め直す)
+                    v, w, status = self.initial_motion_command()
+                    msg.linear.x = float(v)
+                    msg.angular.z = float(w)
+                else:
+                    msg.linear.x = self.initialize_cmd_vel_linear_x  # 従来の初期動作: 前進のみ
+                    msg.angular.z = 0.0
+                    # msg.angular.z = msg.linear.x / self.initialize_radius # 前進 + ゆっくり旋回
                 self.initialize_cmdvel_pub.publish(msg)
                 remaining_time = timeout_sec - elapsed_time
-                self.get_logger().info(f"gnss-lio-switch initializing... Timeout in {remaining_time:.1f} seconds.")
-                # 1秒待機する代わりに、spin_onceでコールバックを処理しつつ待機
-                end_time = time.time() + 1.0
+                if avoid:
+                    self._publish_init_viz(f"LIO raw, {remaining_time:.0f} s left: {status}")
+                self.get_logger().info(
+                    f"gnss-lio-switch initializing... Timeout in {remaining_time:.1f} seconds. {status}",
+                    throttle_duration_sec=1.0)
+                # 待つ間も spin_once でコールバック (点群・切替状態) を処理する
+                end_time = time.time() + (0.1 if avoid else 1.0)
                 while time.time() < end_time:
-                    rclpy.spin_once(self, timeout_sec=0.1)
+                    rclpy.spin_once(self, timeout_sec=0.02)
             self.get_logger().info("gnss-lio-switch is stable now.")
+            self.finish_initial_motion()
             # time.sleep(10)
         else:
             self.get_logger().info("use_gnss_switch is false. Waiting for Nav2 to be ready by checking TF.")
@@ -348,6 +414,292 @@ class Nav2WaypointManager(Node):
             self.get_logger().error(f"Timeout waiting for TF from map to base_link after {timeout.nanoseconds / 1e9} seconds. Shutting down.")
             self.error_flag.set()
             self.shutdown_flag.set()
+
+    # ------------------------------------------------------------ gnss-lio-switch 初期化中の動作
+    def start_initial_motion(self):
+        fp = list(self.init_footprint)
+        self.init_planner = InitialMotionPlanner(
+            max_speed=self.initialize_cmd_vel_linear_x, max_angular=self.init_max_angular,
+            footprint_min_x=fp[0], footprint_max_x=fp[1], footprint_half_width=fp[2],
+            side_margin=self.init_side_margin, stop_distance=self.init_stop_distance,
+            slow_distance=self.init_slow_distance)
+        self.init_memory = {}          # (ix, iy) -> [x, y, 時刻] (initialize_memory_frame)
+        self.init_last_pose = None     # 前回の点群のときの (x, y, yaw) (自己位置の飛びの検出用)
+        self.init_cloud_stamp = None
+        self.init_cloud_sub = self.create_subscription(
+            PointCloud2, self.init_cloud_topic, self.initial_cloud_callback, qos_profile_sensor_data)
+        self.get_logger().info(
+            f"初期動作: 点群 {self.init_cloud_topic} を見て障害物を避けながら進みます "
+            f"(最高 {self.initialize_cmd_vel_linear_x} m/s, 左右の余裕 {self.init_side_margin} m)")
+
+    def _lookup_xyyaw(self, target, source):
+        t = self.tf_buffer.lookup_transform(target, source, rclpy.time.Time())
+        q = t.transform.rotation
+        yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        return t, (t.transform.translation.x, t.transform.translation.y, yaw)
+
+    @staticmethod
+    def _tf_matrix(t):
+        q = t.transform.rotation
+        m = np.array(tf_transformations.quaternion_matrix([q.x, q.y, q.z, q.w]))
+        m[:3, 3] = [t.transform.translation.x, t.transform.translation.y, t.transform.translation.z]
+        return m
+
+    def initial_cloud_callback(self, cloud):
+        try:
+            from sensor_msgs_py import point_cloud2
+            xyz = point_cloud2.read_points_numpy(cloud, field_names=('x', 'y', 'z'), skip_nans=True)
+        except Exception as e:  # noqa: BLE001
+            self.get_logger().warn(f"初期動作: 点群を読めません: {e}", throttle_duration_sec=5.0)
+            return
+        try:
+            sensor_to_base = self.tf_buffer.lookup_transform(
+                self.init_base_frame, cloud.header.frame_id, rclpy.time.Time())
+            base_to_mem, pose = self._lookup_xyyaw(self.init_memory_frame, self.init_base_frame)
+        except TransformException as e:
+            self.get_logger().warn(f"初期動作: 座標変換できません: {e}", throttle_duration_sec=5.0)
+            return
+        now = time.monotonic()
+        # 自己位置が飛んだ (オドメトリの切替など) ら、覚えている点は位置がずれているので捨てる
+        if self.init_last_pose is not None:
+            dt = max(1e-3, now - self.init_cloud_stamp)
+            dx = math.hypot(pose[0] - self.init_last_pose[0], pose[1] - self.init_last_pose[1])
+            dyaw = abs(math.atan2(math.sin(pose[2] - self.init_last_pose[2]), math.cos(pose[2] - self.init_last_pose[2])))
+            if dx > 0.3 + 1.0 * dt or dyaw > math.radians(10) + 1.0 * dt:
+                self.get_logger().info(f"初期動作: 自己位置が飛んだため記憶を消します ({dx:.2f} m, {math.degrees(dyaw):.0f} deg)")
+                self.init_memory.clear()
+        self.init_last_pose = pose
+        self.init_cloud_stamp = now
+        xyz = np.asarray(xyz, dtype=float).reshape(-1, 3)
+        xyz = xyz[np.isfinite(xyz).all(axis=1) & (np.hypot(xyz[:, 0], xyz[:, 1]) >= self.init_min_range)]
+        if len(xyz) == 0:
+            return
+        m = self._tf_matrix(sensor_to_base)
+        pb = xyz @ m[:3, :3].T + m[:3, 3]
+        h = pb[:, 2] - self.init_ground_z
+        keep = ((h >= self.init_min_obstacle_height) & (h <= self.init_max_obstacle_height) &
+                (np.hypot(pb[:, 0], pb[:, 1]) <= self.init_max_range))
+        pb = pb[keep]
+        if len(pb) == 0:
+            return
+        # 記憶用の座標系へ直し、0.1 m のセルにまとめて覚える
+        c, s = math.cos(pose[2]), math.sin(pose[2])
+        mx = pose[0] + c * pb[:, 0] - s * pb[:, 1]
+        my = pose[1] + s * pb[:, 0] + c * pb[:, 1]
+        keys = np.floor(np.c_[mx, my] / 0.1).astype(np.int64)
+        _, idx = np.unique(keys, axis=0, return_index=True)
+        for i in idx:
+            self.init_memory[(int(keys[i, 0]), int(keys[i, 1]))] = (float(mx[i]), float(my[i]), now)
+
+    def initial_motion_command(self):
+        """記憶している点を base_link に直して、進む向き・速度を決める. 点群が来ていなければ止まる."""
+        now = time.monotonic()
+        if self.init_cloud_stamp is None or now - self.init_cloud_stamp > 1.0:
+            self.init_planner.debug = None
+            return 0.0, 0.0, "waiting for point cloud"
+        try:
+            _, pose = self._lookup_xyyaw(self.init_memory_frame, self.init_base_frame)
+        except TransformException:
+            self.init_planner.debug = None
+            return 0.0, 0.0, "waiting for TF"
+        self.init_memory = {k: v for k, v in self.init_memory.items() if now - v[2] <= self.init_memory_time}
+        if self.init_memory:
+            arr = np.array([(v[0], v[1]) for v in self.init_memory.values()])
+            c, s = math.cos(pose[2]), math.sin(pose[2])
+            rx, ry = arr[:, 0] - pose[0], arr[:, 1] - pose[1]
+            pts = np.c_[c * rx + s * ry, -s * rx + c * ry]
+        else:
+            pts = np.zeros((0, 2))
+        return self.init_planner.compute(pts)
+
+    def finish_initial_motion(self):
+        """初期化が終わったら止まり、初期化中に溜まった障害物を消してから走り出す.
+        初期化中の map 座標は切替の瞬間に飛ぶため、その前に costmap / obstacle_monitor に入った障害物は
+        実際とずれた位置に残り、車体を囲んで動けなくなる (スタック) ことがある.
+        そのあと global_costmap で動けない位置 (車体が障害物にかかっている) なら抜け出してから走り出す."""
+        for _ in range(3):
+            self.initialize_cmdvel_pub.publish(Twist())
+        if getattr(self, 'init_planner', None) is not None:
+            stamp = self.get_clock().now().to_msg()
+            self.init_marker_pub.publish(initial_motion_viz.delete_markers(
+                self.init_base_frame, stamp, initial_motion_viz.INIT_NS))
+            self.init_marker_2d_pub.publish(initial_motion_viz.delete_all(self.init_base_frame, stamp))
+            self.init_points_cells_pub.publish(initial_motion_viz._grid_cells(self.init_base_frame, stamp, [], 0.1))
+        if self.init_clear_costmaps:
+            self.obstacle_memory_clear_pub.publish(Empty())
+            for name in ('/local_costmap/clear_entirely_local_costmap',
+                         '/global_costmap/clear_entirely_global_costmap'):
+                cli = self.create_client(ClearEntireCostmap, name)
+                if cli.wait_for_service(timeout_sec=2.0):
+                    fut = cli.call_async(ClearEntireCostmap.Request())
+                    rclpy.spin_until_future_complete(self, fut, timeout_sec=2.0)
+                    self.get_logger().info(f"初期化後に {name} を消去しました")
+                else:
+                    self.get_logger().warn(f"{name} が見つからないため消去しません")
+                self.destroy_client(cli)
+        if self.init_escape_costmap:
+            try:
+                self.escape_from_costmap()
+            except Exception as e:  # noqa: BLE001  抜け出しに失敗しても走行は始める
+                self.get_logger().error(f"global_costmap からの抜け出しで例外: {e}")
+            self.initialize_cmdvel_pub.publish(Twist())
+        if getattr(self, 'init_cloud_sub', None) is not None:
+            self.destroy_subscription(self.init_cloud_sub)
+            self.init_cloud_sub = None
+            self.init_memory = {}
+
+    def escape_from_costmap(self):
+        """global_costmap で動けない位置 (footprint が lethal にかかる / 周りがすべて inscribed) なら、
+        旋回・前進 (後退はしない) で抜け出す. センサで見えない段差や地図に描いた壁も costmap で避ける.
+        動いている間は点群でも当たらないことを確かめ、当たりそうなら止める."""
+        grids = []
+        sub = self.create_subscription(
+            OccupancyGrid, self.init_costmap_topic, lambda m: grids.append(m),
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE))
+        try:
+            # 消去後に作り直された costmap を使う (消去前の古いものは捨てる). 1 Hz で出るので 2 つ目まで待つ
+            end = time.time() + self.init_costmap_wait
+            while time.time() < end and len(grids) < 2:
+                rclpy.spin_once(self, timeout_sec=0.1)
+        finally:
+            self.destroy_subscription(sub)
+        if not grids:
+            self.get_logger().warn(f"{self.init_costmap_topic} が届かないため、動けない位置かどうかを確かめません")
+            return
+        g = grids[-1]
+        fp = list(self.init_footprint)
+        planner = CostmapEscapePlanner(
+            footprint_min_x=fp[0], footprint_max_x=fp[1], footprint_half_width=fp[2],
+            padding=self.init_footprint_padding, max_distance=self.init_escape_max_distance)
+        planner.set_grid(g.data, g.info.width, g.info.height, g.info.resolution,
+                         g.info.origin.position.x, g.info.origin.position.y)
+        try:
+            _, (x, y, yaw) = self._lookup_xyyaw(g.header.frame_id or 'map', self.init_base_frame)
+        except TransformException as e:
+            self.get_logger().warn(f"自己位置を得られないため、動けない位置かどうかを確かめません: {e}")
+            return
+        frame = g.header.frame_id or 'map'
+        reason = planner.stuck_reason(x, y, yaw)
+        if reason is None:
+            self.get_logger().info("global_costmap 上で動ける位置です (抜け出しは不要)")
+            self._publish_escape(planner, frame, (x, y, yaw), [], "OK: not stuck on global_costmap", False)
+            return
+        seq = planner.find_escape(x, y, yaw)
+        if not seq:
+            self._publish_escape(planner, frame, (x, y, yaw), [],
+                                 f"STUCK ({reason}), no safe escape -> leave it to Nav2 recovery", True, 30.0)
+            self.get_logger().warn(
+                f"global_costmap 上で動けない位置です ({reason}) が、安全に抜け出す動きが見つかりません. "
+                "そのまま走り出します (Nav2 のリカバリに任せます)")
+            return
+        # 動きを「その場で旋回 → 前進 (直進または円弧)」に分ける
+        rot = max([d[2] for d in seq if d[3] == 0.0], default=0.0, key=abs)
+        dist = seq[-1][3]
+        kappa = (seq[-1][2] - rot) / dist if dist > 1e-6 else 0.0
+        self.get_logger().info(
+            f"global_costmap 上で動けない位置です ({reason}). 抜け出します: "
+            f"旋回 {math.degrees(rot):+.0f} deg → 前進 {dist:.2f} m (曲率 {kappa:+.2f} 1/m)")
+        plan_text = f"STUCK ({reason}) -> turn {math.degrees(rot):+.0f} deg, forward {dist:.2f} m"
+        self._escape_viz = (planner, frame, (x, y, yaw), seq, plan_text)
+        self._publish_escape(planner, frame, (x, y, yaw), seq, plan_text + " (running)", True)
+        ok = self._run_escape(rot, dist, kappa)
+        self._escape_viz = None
+        try:
+            _, (x2, y2, yaw2) = self._lookup_xyyaw(frame, self.init_base_frame)
+            after = planner.stuck_reason(x2, y2, yaw2)
+        except TransformException:
+            after = "unknown"
+        if ok and after is None:
+            self.get_logger().info("抜け出しました")
+            done = plan_text + " -> DONE"
+        else:
+            self.get_logger().warn(f"抜け出しを途中でやめました ({after or '点群で障害物を検出'}). そのまま走り出します")
+            done = plan_text + f" -> ABORTED ({after or 'obstacle in point cloud'})"
+        self._publish_escape(planner, frame, (x, y, yaw), seq, done, True, 30.0)
+
+    def _publish_escape(self, planner, frame, pose, seq, status, stuck, lifetime=10.0):
+        stamp = self.get_clock().now().to_msg()
+        arr = initial_motion_viz.escape_markers(planner, frame, stamp, pose, seq, status, stuck, lifetime)
+        self.init_marker_pub.publish(arr)
+        # vizanti 用 (購読者がいるときだけ)
+        if self.init_marker_2d_pub.get_subscription_count() > 0:
+            self.init_marker_2d_pub.publish(initial_motion_viz.to_vizanti(arr))
+        if self.init_lethal_cells_pub.get_subscription_count() > 0:
+            self.init_lethal_cells_pub.publish(initial_motion_viz.lethal_cells(planner, frame, stamp, pose))
+
+    def _publish_init_viz(self, status, lifetime=0.5):
+        """初期化中 (と抜け出し中の点群の当たり判定) の表示を出す. vizanti 用は購読者がいるときだけ"""
+        stamp = self.get_clock().now().to_msg()
+        arr = initial_motion_viz.init_markers(self.init_planner, self.init_base_frame, stamp, status, lifetime)
+        self.init_marker_pub.publish(arr)
+        if self.init_marker_2d_pub.get_subscription_count() > 0:
+            self.init_marker_2d_pub.publish(initial_motion_viz.to_vizanti(arr))
+        if self.init_points_cells_pub.get_subscription_count() > 0:
+            self.init_points_cells_pub.publish(
+                initial_motion_viz.points_cells(self.init_planner, self.init_base_frame, stamp))
+
+    def _run_escape(self, rot, dist, kappa):
+        """旋回 rot [rad] のあと、曲率 kappa で dist [m] 進む. 点群で当たりそうなら止めて False を返す."""
+        frame = self.init_memory_frame
+        v_max = self.init_escape_speed
+        w_max = self.init_max_angular * 0.75
+        deadline = time.time() + 30.0
+        _, (_, _, yaw0) = self._lookup_xyyaw(frame, self.init_base_frame)
+        # 旋回
+        while abs(rot) > 1e-3 and time.time() < deadline:
+            _, (_, _, yaw) = self._lookup_xyyaw(frame, self.init_base_frame)
+            remain = rot - math.atan2(math.sin(yaw - yaw0), math.cos(yaw - yaw0))
+            if abs(remain) < math.radians(3.0):
+                break
+            w = math.copysign(min(w_max, max(0.15, 1.5 * abs(remain))), remain)
+            if not self._escape_step(0.0, w):
+                return False
+        # 前進 (直進または円弧)
+        _, (x0, y0, _) = self._lookup_xyyaw(frame, self.init_base_frame)
+        travelled, last = 0.0, (x0, y0)
+        while travelled < dist and time.time() < deadline:
+            v = v_max if dist - travelled > 0.1 else max(0.05, v_max * 0.5)
+            if not self._escape_step(v, max(-w_max, min(w_max, kappa * v))):
+                return False
+            _, (x, y, _) = self._lookup_xyyaw(frame, self.init_base_frame)
+            travelled += math.hypot(x - last[0], y - last[1])
+            last = (x, y)
+        self.initialize_cmdvel_pub.publish(Twist())
+        return time.time() < deadline
+
+    def _escape_step(self, v, w):
+        """点群で当たらないことを確かめてから 0.1 秒だけ (v, w) を出す"""
+        pts = np.zeros((0, 2))
+        if self.init_memory:
+            try:
+                _, pose = self._lookup_xyyaw(self.init_memory_frame, self.init_base_frame)
+                arr = np.array([(m[0], m[1]) for m in self.init_memory.values()])
+                c, s = math.cos(pose[2]), math.sin(pose[2])
+                rx, ry = arr[:, 0] - pose[0], arr[:, 1] - pose[1]
+                pts = np.c_[c * rx + s * ry, -s * rx + c * ry]
+            except TransformException:
+                pass
+        if self.init_planner.collides(pts, v, w):
+            self.initialize_cmdvel_pub.publish(Twist())
+            self.get_logger().warn("抜け出しの途中で、点群の障害物に当たりそうなため止まりました")
+            return False
+        msg = Twist()
+        msg.linear.x = float(v)
+        msg.angular.z = float(w)
+        self.initialize_cmdvel_pub.publish(msg)
+        if self._escape_viz is not None and time.time() - self._escape_viz_time > 1.0:
+            # 抜け出しの途中も表示を出し直す (計画は出発時の位置で描く)
+            self._escape_viz_time = time.time()
+            planner, frame, pose0, seq, text = self._escape_viz
+            self._publish_escape(planner, frame, pose0, seq, text + f" (running v={v:.2f} w={w:+.2f})", True)
+            # 抜け出し中の当たり判定に使っている点群と、2 秒先までの車体も出す
+            self.init_planner.debug = {'points': pts, 'headings': self.init_planner.headings, 'free': None,
+                                       'margin': 0.0, 'chosen': None, 'cmd': (v, w), 'mode': 'forward'}
+            self._publish_init_viz("escaping (point cloud check)", lifetime=1.5)
+        end = time.time() + 0.1
+        while time.time() < end:
+            rclpy.spin_once(self, timeout_sec=0.02)
+        return True
 
     def odometry_switch_type_callback(self, msg):
         self.odometry_switch_type = msg.data

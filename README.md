@@ -65,8 +65,24 @@ Nav2のアクションクライアントとして動作し、ウェイポイン�
 | `yaw_goal_tolerance` | double | `0.25` | デフォルトの角度許容誤差 [rad] |
 | `xy_goal_tolerance` | double | `0.25` | デフォルトの距離許容誤差 [m] |
 | `cmd_vel_topic` | string | `"/cmd_vel"` | 初期化動作時に使用する速度トピック名 |
-| `initialize_cmd_vel_linear_x` | double | `0.1` | 初期化動作時の並進速度 [m/s] |
-| `initialize_radius` | double | `3.0` | 初期化動作時の旋回半径 (現在は直進のみで使用) |
+| `initialize_cmd_vel_linear_x` | double | `0.3` | 初期化動作時の並進速度 (`avoid` では最高速度) [m/s] |
+| `initialize_radius` | double | `3.0` | 初期化動作時の旋回半径 (`straight` で旋回を使うときのみ) |
+| `initialize_mode` | string | `"avoid"` | 初期化動作。`avoid`: 点群を見て障害物を避けながら進む / `straight`: 従来どおり直進のみ |
+| `initialize_cloud_topic` | string | `"/hokuyo3d/hokuyo_cloud2"` | `avoid` で使う 3D 点群 |
+| `initialize_side_margin` | double | `0.4` | 障害物から左右に空ける幅 [m]。通れないときは半分、0.05 m と減らす |
+| `initialize_stop_distance` | double | `0.6` | 前方の空きがこれ未満の向きには進まない [m] (車体前端から) |
+| `initialize_slow_distance` | double | `2.0` | 前方の空きがこれ未満なら減速し、これ以上空いた向きへ早めに避ける [m] |
+| `initialize_max_angular` | double | `0.4` | 初期化動作時の最大角速度 [rad/s] |
+| `initialize_footprint` | double[] | `[-0.535, 0.195, 0.29]` | 車体の後端 x・前端 x・半幅 [m] (base_link 基準) |
+| `initialize_memory_frame` / `initialize_memory_time` | string / double | `"map"` / `10.0` | 見えなくなった (真横・後ろの) 点を覚えておく座標系と時間 [s] |
+| `initialize_ground_z`, `initialize_min_obstacle_height`, `initialize_max_obstacle_height`, `initialize_max_range` | double | `-0.068`, `0.10`, `1.5`, `6.0` | 点群から障害物とする点の範囲 (obstacle_monitor と同じ考え方) |
+| `initialize_clear_costmaps` | bool | `True` | 初期化が終わったら obstacle_monitor の記憶と local / global costmap を消してから走り出す |
+| `initialize_min_range` | double | `0.3` | センサからの水平距離がこれ未満の点は捨てる [m] (反射なしの点が (0,0,0) で入るため) |
+| `initialize_escape_costmap` | bool | `True` | 初期化が終わったら global_costmap で動けない位置か確かめ、そうなら旋回・前進で抜け出す |
+| `initialize_costmap_topic` | string | `"/global_costmap/costmap"` | 抜け出しの判定に使う costmap (OccupancyGrid) |
+| `initialize_costmap_wait` | double | `5.0` | 消去後の costmap が届くのを待つ時間 [s] |
+| `initialize_footprint_padding` | double | `0.1` | Nav2 の `footprint_padding` と同じ値にする [m] |
+| `initialize_escape_speed` / `initialize_escape_max_distance` | double | `0.15` / `2.0` | 抜け出すときの速度 [m/s] と、最も遠くまで進む距離 [m] |
 | `original_speed` | double | `0.56` | `normal` 属性時に復帰する速度 [m/s] |
 
 #### トピック (Publishers)
@@ -99,7 +115,21 @@ Nav2のアクションクライアントとして動作し、ウェイポイン�
 ### 主な機能
 
 1.  **ウェイポイントの読み込み**: 指定されたJSONファイルからウェイポイントと属性を読み込みます。
-2.  **初期化動作 (`wait_for_stable_odometry_switch_type`)**: `use_gnss_switch` が有効な場合、オドメトリタイプが "LIO raw" 以外になるまで待機し、その間微速前進指令を出します。
+2.  **初期化動作 (`wait_for_stable_odometry_switch_type`)**: `use_gnss_switch` が有効な場合、オドメトリタイプが "LIO raw" 以外になるまで待機し、その間ゆっくり進みます (`src/initial_motion.py`)。
+    - 初期化中は地図上の向きが当てにならないため、地図・costmap は使わず、3D 点群を base_link に直した点だけで進む向きを決めます。
+    - 正面から左右 60° までの向きごとに、車体の幅 + 左右の余裕 (`initialize_side_margin`) の帯の空き距離を求め、前方 `initialize_slow_distance` 以上空いた向きのうち最も曲がらない向きへ進みます (GNSS で向きを求めやすいよう、空いていればまっすぐ進む)。壁や障害物から左右に余裕を取るため、初期化後に車体が costmap の膨張域にかかって動けなくなるのを防ぎます。
+    - 指令は 2 秒先まで車体の軌跡をなぞって当たらないことを確かめてから出します (曲がるときに後部が外へ振れる分も含む)。進めないときはその場で旋回できる場合だけ旋回し、それもできなければ止まって待ちます。
+    - 初期化が終わると止まり、`/obstacle_monitor/clear_memory` と Nav2 の `clear_entirely_*_costmap` で、初期化中に溜まった (切替で位置のずれた) 障害物を消してから走り出します。
+    - そのあと (自己位置が正しくなったので) global_costmap で動けない位置か確かめます。footprint (+ padding) が lethal にかかっている (DWB が動けない) か、中心と周り 8 セルがすべて inscribed 以上 (NavFn がプランを作れない) なら、旋回・前進・前進しながら曲がる動きの中から、旋回量 + 距離が最も小さく、抜け出した先で padding + 0.1 m の余裕が取れる動きを選んで抜け出します。センサで見えない段差や地図に描いた壁もここで避けられます。
+      - 途中で車体が lethal に近づく・重なりが広がる動き (壁を突き抜ける、曲がるときに後部を食い込ませる) は使いません。後ろは見えないため後退もしません。
+      - 動いている間は点群でも当たらないことを確かめ、当たりそうなら止めます。安全な動きが見つからないとき (壁に数 cm まで寄っているときなど) はそのまま走り出し、Nav2 のリカバリに任せます。
+    - 様子は RViz の `/initial_motion/markers` (MarkerArray) で見られます (nav2_view.rviz の「Initial Motion (gnss switch)」)。中身は `src/initial_motion_viz.py`。
+      - 初期化中 (base_link): 候補の向きごとの空き距離 (緑 = 十分空いている / 黄 = 進めるが近い / 赤 = 進めない)、選んだ向き (水色の矢印)、車体の幅 + 左右の余裕の帯 (水色の枠)、いまの指令で 2 秒先までの車体 (白)、判断に使った障害物の点 (橙)、状態の文字。
+      - 抜け出し (map): 周りの lethal セル (赤)、いまの footprint + padding (動けなければ赤)、抜け出す経路 (青) と抜け出した先 (緑. 外側の線は padding + 余裕)、状態の文字 (STUCK / DONE / ABORTED)。30 秒残ります。
+      - vizanti では次のウィジェットを追加します (vizanti は LINE_LIST / POINTS を描けないため、描ける形に直したものを別のトピックで出します。購読者がいるときだけ出ます)。
+        - MarkerArray: `/initial_motion/markers_2d` (上と同じ内容を LINE_STRIP・ARROW・TEXT で)
+        - GridCells: `/initial_motion/points_cells` (初期化中に判断に使った障害物の点. 橙など)
+        - GridCells: `/initial_motion/lethal_cells` (抜け出しのときの lethal セル. 赤など)
 3.  **ナビゲーション実行 (`main_loop`)**:
     - 順番にNav2へゴールを送信します。
     - 独自の到着判定ロジックを持ち、Nav2の判定とは別に、設定された `xy_tolerance` と `yaw_tolerance` に基づいて到着を確認します。

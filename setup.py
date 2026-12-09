@@ -10,7 +10,9 @@ setup(
     packages=[package_name], 
     py_modules=[
         # 既存のモジュールに加えて新しいモジュールを追加
-        'src.waypoint_manager'
+        'src.waypoint_manager',
+        'src.initial_motion',
+        'src.initial_motion_viz',
     ],
     install_requires=['setuptools'],
     zip_safe=True,
