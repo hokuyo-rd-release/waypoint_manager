@@ -101,6 +101,16 @@ class Nav2WaypointManager(Node):
             "initialize_footprint", [-0.535, 0.195, 0.29]).value  # [後端 x, 前端 x, 半幅] (base_link 基準)
         # 初期化が終わったら、初期化中に溜まった (位置のずれた) 障害物を消してから走り出す
         self.init_clear_costmaps = self.declare_parameter("initialize_clear_costmaps", True).value
+        # 切替 (初期化の完了) から自律走行に移るまでの待ちを最小限にする. 切替で止まり、記憶と costmap の消去は
+        # 依頼だけして待たず、動けない位置かは初期化中から受け取っている global_costmap ですぐ確かめて (動けない位置の
+        # ときだけ抜け出す)、すぐにゴールを送る. false なら消去の完了と costmap の更新を待ってから走り出す (以前の動き)
+        self.init_smooth_handover = self.declare_parameter("initialize_smooth_handover", False).value
+        # 引き継ぎの間 (Nav2 がゴールを受け付けるまで) も止まらずに初期動作の指令を出し続ける (既定はしない)
+        self.init_handover_drive = self.declare_parameter("initialize_handover_drive", False).value
+        self.handover = False          # 初期動作から自律走行へ引き継いでいる途中か
+        self.init_costmap_latest = None
+        self.init_costmap_sub = None
+        self._clear_futures = []
         # 初期化が終わったら global_costmap で動けない位置か確かめ、そうなら旋回・前進で抜け出す
         self.init_escape_costmap = self.declare_parameter("initialize_escape_costmap", True).value
         self.init_costmap_topic = self.declare_parameter("initialize_costmap_topic", "/global_costmap/costmap").value
@@ -116,6 +126,9 @@ class Nav2WaypointManager(Node):
         # 自己位置を見失ったときの復旧は、gnss モード (use_gnss_switch) では既定でしない. true で gnss モードでもする.
         # スタックしたとき (進まない / ゴールが ABORTED) の復旧は、どちらのモードでも行う
         self.lost_recovery_in_gnss_mode = self.declare_parameter("lost_recovery_in_gnss_mode", False).value
+        # localization モード (use_gnss_switch=false) では、見失ったとき・スタックしたときのどちらの復旧も既定でしない.
+        # true で localization モードでも復旧する
+        self.recovery_in_localization_mode = self.declare_parameter("recovery_in_localization_mode", False).value
         # 自己位置を見失ったことの判定
         #   gnss モード: /rsf/rsf_odom_type が good_odom_types (既定 "GNSS (switch)" / "LIO (switch)") 以外である状態が
         #                lost_hold_time 続いたら見失った、good_odom_types のどれかである状態が recovered_hold_time 続いたら
@@ -165,6 +178,8 @@ class Nav2WaypointManager(Node):
 
 
         self.current_waypoint_index = 0
+        # WP 0 の通り過ぎ判定で「1つ前の点」として使う位置 (WP 0 へ向かい始めたときのロボット位置)
+        self.wp0_ref_pos = None
         self.is_navigating = False
         self.arrival_check_count = 0
         self.shutdown_flag = threading.Event()
@@ -234,9 +249,10 @@ class Nav2WaypointManager(Node):
         self.resume_waypoint_sub = self.create_subscription(Empty, '/resume_waypoint', self.resume_waypoint_callback, 10)
 
         self.load_waypoints_from_json()
+        # ウェイポイントの表示 (中で 3 秒待つ) は初期化の前に済ませる (初期化のあと止まらずに走り出すため)
+        self.update_waypoint_visualization()
         self.wait_for_stable_odometry_switch_type()
         self.navigation_ready = True
-        self.update_waypoint_visualization()
         self.main_loop_timer = self.create_timer(0.1, self.main_loop)
         self.get_logger().info("Execute mode enabled. Starting navigation...")
 
@@ -467,8 +483,10 @@ class Nav2WaypointManager(Node):
             while rclpy.ok() and (self.get_clock().now() - start_time) < timeout:
                 if self.tf_buffer.can_transform('map', 'base_link', rclpy.time.Time()):
                     self.get_logger().info("TF from map to base_link is available. Nav2 should be ready.")
-                    # localization モードでも、走り出す前に global_costmap で動けない位置か確かめて抜け出す
-                    if self.init_escape_costmap and self.initialize_mode == "avoid":
+                    # localization モードではスタックの判定・抜け出し (と RViz の STUCK 表示) を既定でしない.
+                    # recovery_in_localization_mode=true のときだけ、走り出す前に global_costmap で動けない位置か確かめて抜け出す
+                    if (self.recovery_in_localization_mode and self.init_escape_costmap
+                            and self.initialize_mode == "avoid"):
                         self.start_sensor()
                         self.clear_and_escape("起動時", clear=False)
                     return
@@ -481,6 +499,11 @@ class Nav2WaypointManager(Node):
     # ------------------------------------------------------------ gnss-lio-switch 初期化中の動作
     def start_initial_motion(self):
         self.start_sensor()
+        if self.init_smooth_handover and self.init_escape_costmap and self.init_costmap_sub is None:
+            # 切替のあとすぐに動けない位置か確かめられるよう、初期化中から global_costmap を受け取っておく
+            self.init_costmap_sub = self.create_subscription(
+                OccupancyGrid, self.init_costmap_topic, lambda m: setattr(self, 'init_costmap_latest', m),
+                QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE))
         self.get_logger().info(
             f"初期動作: 点群 {self.init_cloud_topic} を見て障害物を避けながら進みます "
             f"(最高 {self.initialize_cmd_vel_linear_x} m/s, 左右の余裕 {self.init_side_margin} m)")
@@ -623,10 +646,88 @@ class Nav2WaypointManager(Node):
         """初期化が終わったら止まり、初期化中に溜まった障害物を消してから走り出す.
         初期化中の map 座標は切替の瞬間に飛ぶため、その前に costmap / obstacle_monitor に入った障害物は
         実際とずれた位置に残り、車体を囲んで動けなくなる (スタック) ことがある.
-        そのあと global_costmap で動けない位置 (車体が障害物にかかっている) なら抜け出してから走り出す."""
-        self.clear_and_escape("初期化後", clear=self.init_clear_costmaps)
+        そのあと global_costmap で動けない位置 (車体が障害物にかかっている) なら抜け出してから走り出す.
+        initialize_smooth_handover なら止まらずに自律走行へ引き継ぐ (動けない位置のときだけ止まって抜け出す)."""
+        if not self.init_smooth_handover:
+            self.clear_and_escape("初期化後", clear=self.init_clear_costmaps)
+            return
+        if self.init_clear_costmaps:
+            self.request_clear("初期化後")
+        grid = self.init_costmap_latest
+        if self.init_costmap_sub is not None:
+            self.destroy_subscription(self.init_costmap_sub)
+            self.init_costmap_sub = None
+        if self.init_escape_costmap and grid is not None:
+            reason = self.quick_stuck_check(grid)
+            if reason is not None:
+                self.get_logger().warn(f"初期化後: global_costmap 上で動けない位置です ({reason}). 止まって抜け出します")
+                self.clear_and_escape("初期化後", clear=False, grid=grid)
+                return
+        elif self.init_escape_costmap:
+            # costmap がまだ届いていない: 今までどおり止まって確かめる
+            self.clear_and_escape("初期化後", clear=False)
+            return
+        if self.init_handover_drive:
+            # 止まらずに引き継ぐ: Nav2 がゴールを受け付けるまで main_loop が初期動作の指令を出し続ける
+            self.handover = True
+            self.get_logger().info("初期化後: 止まらずに自律走行へ引き継ぎます (Nav2 がゴールを受け付けるまで初期動作を続けます)")
+            return
+        # 止まって、待たずにすぐゴールを送る (main_loop が送る)
+        for _ in range(3):
+            self.initialize_cmdvel_pub.publish(Twist())
+        stamp = self.get_clock().now().to_msg()
+        self.init_marker_pub.publish(initial_motion_viz.delete_markers(
+            self.init_base_frame, stamp, initial_motion_viz.INIT_NS))
+        self.init_marker_2d_pub.publish(initial_motion_viz.delete_all(self.init_base_frame, stamp))
+        self.stop_sensor()
+        self.get_logger().info("初期化後: 止まって、待たずに自律走行へ移ります")
 
-    def clear_and_escape(self, context, clear=True, escape=True):
+    def request_clear(self, context):
+        """obstacle_monitor の記憶と local / global costmap の消去を依頼する (完了は待たない)"""
+        self.obstacle_memory_clear_pub.publish(Empty())
+        for name in ('/local_costmap/clear_entirely_local_costmap',
+                     '/global_costmap/clear_entirely_global_costmap'):
+            cli = self.create_client(ClearEntireCostmap, name)
+            if cli.service_is_ready() or cli.wait_for_service(timeout_sec=0.2):
+                fut = cli.call_async(ClearEntireCostmap.Request())
+                self._clear_futures.append((cli, fut))  # 完了するまで client を残す
+                self.get_logger().info(f"{context}: {name} の消去を依頼しました")
+            else:
+                self.get_logger().warn(f"{context}: {name} が見つからないため消去しません")
+                self.destroy_client(cli)
+
+    def quick_stuck_check(self, grid):
+        """受け取り済みの global_costmap と今の自己位置で、動けない位置か確かめる (待たない). 動けるなら None"""
+        fp = list(self.init_footprint)
+        planner = CostmapEscapePlanner(
+            footprint_min_x=fp[0], footprint_max_x=fp[1], footprint_half_width=fp[2],
+            padding=self.init_footprint_padding, max_distance=self.init_escape_max_distance)
+        planner.set_grid(grid.data, grid.info.width, grid.info.height, grid.info.resolution,
+                         grid.info.origin.position.x, grid.info.origin.position.y)
+        try:
+            _, (x, y, yaw) = self._lookup_xyyaw(grid.header.frame_id or 'map', self.init_base_frame)
+        except TransformException:
+            return None
+        return planner.stuck_reason(x, y, yaw)
+
+    def handover_step(self):
+        """初期動作から自律走行への引き継ぎ中 (main_loop から呼ぶ). Nav2 がゴールを受け付けたら終える"""
+        if self.is_navigating or not self.handover:
+            self.handover = False
+            stamp = self.get_clock().now().to_msg()
+            self.init_marker_pub.publish(initial_motion_viz.delete_markers(
+                self.init_base_frame, stamp, initial_motion_viz.INIT_NS))
+            self.init_marker_2d_pub.publish(initial_motion_viz.delete_all(self.init_base_frame, stamp))
+            self.stop_sensor()
+            self.get_logger().info("自律走行へ引き継ぎました")
+            return
+        v, w, status = self.initial_motion_command()
+        msg = Twist()
+        msg.linear.x, msg.angular.z = float(v), float(w)
+        self.initialize_cmdvel_pub.publish(msg)
+        self._publish_init_viz(f"handing over to Nav2: {status}", label="HANDOVER")
+
+    def clear_and_escape(self, context, clear=True, escape=True, grid=None):
         """止まり、(clear なら) obstacle_monitor の記憶と local / global costmap を消し、(escape なら)
         global_costmap で動けない位置か確かめて抜け出す. 最後に点群の購読をやめる.
         初期化後・自己位置を見失って戻ったあと・スタックしたときに使う."""
@@ -656,7 +757,7 @@ class Nav2WaypointManager(Node):
                 self.destroy_client(cli)
         if escape and self.init_escape_costmap:
             try:
-                self.escape_from_costmap()
+                self.escape_from_costmap(grid)
             except Exception as e:  # noqa: BLE001  抜け出しに失敗しても走行は始める
                 self.get_logger().error(f"{context}: global_costmap からの抜け出しで例外: {e}")
             self.initialize_cmdvel_pub.publish(Twist())
@@ -706,12 +807,14 @@ class Nav2WaypointManager(Node):
         return self.relocalize_motion
 
     def recovery_active(self):
-        """スタックしたとき (進まない / ゴールが ABORTED) に復旧するか (どちらのモードでも)"""
-        return self.recovery_enable
+        """スタックしたとき (進まない / ゴールが ABORTED) に復旧するか. localization モードでは既定でしない"""
+        return self.recovery_enable and (self.use_gnss_switch_flg or self.recovery_in_localization_mode)
 
     def lost_recovery_active(self):
         """自己位置を見失ったときに復旧するか. gnss モードでは既定でしない"""
-        return self.recovery_enable and (not self.use_gnss_switch_flg or self.lost_recovery_in_gnss_mode)
+        if self.use_gnss_switch_flg:
+            return self.recovery_enable and self.lost_recovery_in_gnss_mode
+        return self.recovery_active()  # localization モード: recovery_in_localization_mode のときだけ
 
     def check_recovery_needed(self):
         """走行中に見失い・スタックを調べ、必要なら recovery_request を立てる (main_loop から呼ぶ)"""
@@ -826,21 +929,22 @@ class Nav2WaypointManager(Node):
         self.initialize_cmdvel_pub.publish(Twist())
         self.get_logger().info(f"自己位置が戻りました ({time.monotonic() - start:.0f} 秒)")
 
-    def escape_from_costmap(self):
+    def escape_from_costmap(self, grid=None):
         """global_costmap で動けない位置 (footprint が lethal にかかる / 周りがすべて inscribed) なら、
         旋回・前進 (後退はしない) で抜け出す. センサで見えない段差や地図に描いた壁も costmap で避ける.
         動いている間は点群でも当たらないことを確かめ、当たりそうなら止める."""
-        grids = []
-        sub = self.create_subscription(
+        grids = [] if grid is None else [grid]
+        sub = None if grid is not None else self.create_subscription(
             OccupancyGrid, self.init_costmap_topic, lambda m: grids.append(m),
             QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE))
         try:
             # 消去後に作り直された costmap を使う (消去前の古いものは捨てる). 1 Hz で出るので 2 つ目まで待つ
             end = time.time() + self.init_costmap_wait
-            while time.time() < end and len(grids) < 2:
+            while sub is not None and time.time() < end and len(grids) < 2:
                 rclpy.spin_once(self, timeout_sec=0.1)
         finally:
-            self.destroy_subscription(sub)
+            if sub is not None:
+                self.destroy_subscription(sub)
         if not grids:
             self.get_logger().warn(f"{self.init_costmap_topic} が届かないため、動けない位置かどうかを確かめません")
             return
@@ -1121,6 +1225,7 @@ class Nav2WaypointManager(Node):
         if self.is_looping:
             self.get_logger().info('Looping waypoints...')
             self.current_waypoint_index = 0
+            self.wp0_ref_pos = None  # 次に WP 0 へ向かい始めた位置を取り直す
         else:
             self.get_logger().info('Run once mode. Shutting down node...')
             self.destroy_timer(self.main_loop_timer)
@@ -1245,6 +1350,15 @@ class Nav2WaypointManager(Node):
         # wait で止まっている間も出し続ける (止まっている間の検出範囲もその区間の属性で決まる)
         self.zone_pub.publish(String(data=self.zone_request()))
 
+        # 終わった costmap 消去の依頼を片付ける
+        for cli, fut in list(self._clear_futures):
+            if fut.done():
+                self.destroy_client(cli)
+                self._clear_futures.remove((cli, fut))
+        # 初期動作から自律走行への引き継ぎ中 (ゴールを受け付けるまで初期動作を続ける)
+        if self.handover:
+            self.handover_step()
+
         # 見失い・スタックを調べる. 復旧は main の spin ループの合間で run_recovery が行う
         self.check_recovery_needed()
         if self.recovery_request is not None:
@@ -1314,33 +1428,29 @@ class Nav2WaypointManager(Node):
                     f"Target WP[{self.current_waypoint_index}]: xy_tol={xy_tolerance:.2f}, yaw_tol={yaw_tolerance:.2f}, attr='{attr_type}', val={attr_value}, yaw_err='{yaw_err}, dist_err='{dist_err}'"
                 )
 
+                # WP 0 には1つ前の WP がないので、WP 0 へ向かい始めたときの位置を代わりに使う
+                if self.current_waypoint_index == 0:
+                    if self.wp0_ref_pos is None:
+                        self.wp0_ref_pos = (pos.x, pos.y)
+                else:
+                    self.wp0_ref_pos = None
+
                 # --- ウェイポイントを通り過ぎたかどうかの判定（複数スキップ対応） ---
+                # 通り過ぎた最後の WP を「到着した WP」として扱い、下の到着処理で属性を処理して次へ進む.
+                # (ここで index を進めると到着処理でもう1つ進み、1つ通り過ぎただけで2つ進んでしまう)
                 is_passed = False
-                passed_check_done = False
-                while not passed_check_done and self.current_waypoint_index < len(self.waypoints):
-                    # 最初のウェイポイント以外、かつ、目標地点に十分近づいている場合に判定
-                    # 遠くで障害物回避した場合などに誤ってスキップするのを防ぐ
-                    if self.current_waypoint_index > 0:
-                        current_goal_pose = self.waypoints[self.current_waypoint_index].pose
-                        prev_pose = self.waypoints[self.current_waypoint_index - 1].pose
-
-                        # ベクトルA: prev_wp -> current_wp
-                        vec_a_x = current_goal_pose.position.x - prev_pose.position.x
-                        vec_a_y = current_goal_pose.position.y - prev_pose.position.y
-                        # ベクトルB: current_wp -> robot_pos
-                        vec_b_x = pos.x - current_goal_pose.position.x
-                        vec_b_y = pos.y - current_goal_pose.position.y
-
-                        dot_product = vec_a_x * vec_b_x + vec_a_y * vec_b_y
-                        
-                        if dot_product > 0:
-                            self.get_logger().info(f"Waypoint {self.current_waypoint_index} has been passed. Checking next one.")
-                            self.current_waypoint_index += 1 # 次のウェイポイントをチェック
-                            is_passed = True
-                        else:
-                            passed_check_done = True # 通り過ぎていないのでチェック終了
-                    else:
-                        passed_check_done = True # 最初のウェイポイントなのでチェック終了
+                passed_index = None
+                k = self.current_waypoint_index
+                while k < len(self.waypoints) and self.is_waypoint_passed(k, pos.x, pos.y):
+                    self.get_logger().info(f"Waypoint {k} has been passed.")
+                    passed_index = k
+                    # stop / wait の WP は通り過ぎても読み飛ばさず、必ずその属性を処理する
+                    if k < len(self.attributes) and self.attributes[k].get('type', 'normal') in ('stop', 'wait'):
+                        break
+                    k += 1
+                if passed_index is not None:
+                    self.current_waypoint_index = passed_index
+                    is_passed = True
                 # -----------------------------------------
 
                 # 到着判定: 距離と角度がそれぞれの許容誤差以内であること(AND条件)
@@ -1380,6 +1490,33 @@ class Nav2WaypointManager(Node):
                 # 全てのウェイポイントが完了したかチェック
                 if self.current_waypoint_index >= len(self.waypoints):
                     self.check_loop_or_finish()
+
+    def is_waypoint_passed(self, index, x, y):
+        """ロボット (x, y) がウェイポイント index を進行方向に通り過ぎたか.
+
+        「1つ前の点 -> WP」のベクトルと「WP -> ロボット」のベクトルの内積が正なら通り過ぎたとみなす.
+        WP 0 の「1つ前の点」は WP 0 へ向かい始めたときのロボット位置 (wp0_ref_pos).
+        """
+        goal = self.waypoints[index].pose.position
+        if index > 0:
+            prev = self.waypoints[index - 1].pose.position
+            prev_x, prev_y = prev.x, prev.y
+        elif self.wp0_ref_pos is not None:
+            prev_x, prev_y = self.wp0_ref_pos
+        else:
+            return False
+
+        # ベクトルA: prev -> wp
+        vec_a_x = goal.x - prev_x
+        vec_a_y = goal.y - prev_y
+        # 1つ前の点と WP がほぼ同じ位置だと向きが決まらず、誤って通り過ぎ判定になるので判定しない
+        # (WP 0 の上から走り始めた場合など. そのときは通常の到着判定に任せる)
+        if math.hypot(vec_a_x, vec_a_y) < 0.1:
+            return False
+        # ベクトルB: wp -> robot
+        vec_b_x = x - goal.x
+        vec_b_y = y - goal.y
+        return vec_a_x * vec_b_x + vec_a_y * vec_b_y > 0
 
     def process_waypoint_attribute(self, attribute):
         self.reset_attribute_state()  # 前回のwaypointのattributeを解除する

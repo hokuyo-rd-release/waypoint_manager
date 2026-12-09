@@ -77,6 +77,8 @@ Nav2のアクションクライアントとして動作し、ウェイポイン�
 | `initialize_odom_topic` | string | `"/rsf/lio_imu_rate_odom"` | 初期化中 (と見失っている間) の自己位置を取る LIO のオドメトリ。初期化中の map -> base_link の TF は位置が GNSS 由来・向きが LIO 由来で食い違うため、点の記憶と元の進路に戻る処理はこの座標系で行う。届かないときは下の座標系の TF を使う |
 | `initialize_memory_frame` / `initialize_memory_time` | string / double | `"map"` / `10.0` | オドメトリが届かないときに使う座標系と、見えなくなった (真横・後ろの) 点を覚えておく時間 [s] |
 | `initialize_ground_z`, `initialize_min_obstacle_height`, `initialize_max_obstacle_height`, `initialize_max_range` | double | `-0.068`, `0.10`, `1.5`, `6.0` | 点群から障害物とする点の範囲 (obstacle_monitor と同じ考え方) |
+| `initialize_smooth_handover` | bool | `True` | 切替 (初期化の完了) から自律走行に移るまでの待ちを最小限にする。切替で止まり、消去は依頼だけして待たず、動けない位置かは初期化中から受け取っている global_costmap ですぐ確かめて (動けない位置のときだけ抜け出す)、すぐにゴールを送る。false なら消去の完了と costmap の更新を待ってから走り出す |
+| `initialize_handover_drive` | bool | `False` | 引き継ぎの間 (Nav2 がゴールを受け付けるまで) も止まらずに初期動作の指令を出し続ける |
 | `initialize_clear_costmaps` | bool | `True` | 初期化が終わったら obstacle_monitor の記憶と local / global costmap を消してから走り出す |
 | `initialize_min_range` | double | `0.3` | センサからの水平距離がこれ未満の点は捨てる [m] (反射なしの点が (0,0,0) で入るため) |
 | `initialize_escape_costmap` | bool | `True` | 初期化が終わったら global_costmap で動けない位置か確かめ、そうなら旋回・前進で抜け出す |
@@ -85,7 +87,8 @@ Nav2のアクションクライアントとして動作し、ウェイポイン�
 | `initialize_footprint_padding` | double | `0.1` | Nav2 の `footprint_padding` と同じ値にする [m] |
 | `initialize_escape_speed` / `initialize_escape_max_distance` | double | `0.15` / `3.0` | 抜け出すときの速度 [m/s] と、最も遠くまで進む距離 [m] |
 | `recovery_enable` | bool | `True` | 走行中に自己位置を見失ったとき・スタックしたときに復旧する |
-| `lost_recovery_in_gnss_mode` | bool | `False` | gnss モード (`use_gnss_switch`) でも、自己位置を見失ったときの復旧をする。既定ではしない (スタックしたときの復旧はどちらのモードでも行う) |
+| `lost_recovery_in_gnss_mode` | bool | `False` | gnss モード (`use_gnss_switch`) でも、自己位置を見失ったときの復旧をする。既定ではしない (gnss モードでもスタックしたときの復旧は行う) |
+| `recovery_in_localization_mode` | bool | `False` | localization モードでも走行中の復旧 (見失ったとき・スタックしたとき) と、起動時の global_costmap からの抜け出しをする。既定ではどれもしない |
 | `good_odom_types` | string[] | `["GNSS (switch)", "LIO (switch)"]` | gnss モード: `/rsf/rsf_odom_type` がこれら以外 (`LIO raw`、`LIO ( gnss is abnormal )` など) なら見失った、これらのどれかなら戻った (大文字小文字・空白の違いは無視) |
 | `lost_hold_time` / `recovered_hold_time` | double | `2.0` / `2.0` | gnss モード: 上の状態がこの時間続いたら見失った / 戻ったとする [s] |
 | `loc_converged_topic` | string | `"/localization/registration_converged"` | localization モード: 地図との照合が収束したか (simple_fastlio_localization が出す) |
@@ -131,7 +134,7 @@ Nav2のアクションクライアントとして動作し、ウェイポイン�
     - 初期化中は地図上の向きが当てにならないため、地図・costmap は使わず、3D 点群を base_link に直した点だけで進む向きを決めます。
     - 正面から左右 60° までの向きごとに、車体の幅 + 左右の余裕 (`initialize_side_margin`) の帯の空き距離を求め、前方 `initialize_slow_distance` 以上空いた向きのうち、元の進路 (初期動作を始めたときの位置と向きの直線) の先へ戻る向き (2 m 先で線に合流する向き。進路から最大 45°) に最も近い向きへ進みます。障害物を避けたあとは進路の線に戻り、元の向きで進みます (GNSS で向きを求めやすいよう、なるべく同じ線の上をまっすぐ進む)。行き止まりでその場で旋回したときだけ、旋回し終えて進み出した位置と向きを新しい進路にします。壁や障害物から左右に余裕を取るため、初期化後に車体が costmap の膨張域にかかって動けなくなるのを防ぎます。
     - 指令は 2 秒先まで車体の軌跡をなぞって当たらないことを確かめてから出します (曲がるときに後部が外へ振れる分も含む)。進めないときはその場で旋回できる場合だけ旋回し、それもできなければ止まって待ちます。
-    - 初期化が終わると止まり、`/obstacle_monitor/clear_memory` と Nav2 の `clear_entirely_*_costmap` で、初期化中に溜まった (切替で位置のずれた) 障害物を消してから走り出します。
+    - 初期化が終わると、`/obstacle_monitor/clear_memory` と Nav2 の `clear_entirely_*_costmap` で、初期化中に溜まった (切替で位置のずれた) 障害物の消去を依頼し (完了は待たない)、止まってすぐにゴールを送ります (`initialize_smooth_handover`。切替からゴールの受け付けまで 0.1 秒程度)。ウェイポイントの表示 (3 秒かかる) は初期化の前に済ませます。
     - そのあと (自己位置が正しくなったので) global_costmap で動けない位置か確かめます。footprint (+ padding) が lethal にかかっている (DWB が動けない) か、中心と周り 8 セルがすべて inscribed 以上 (NavFn がプランを作れない) なら、旋回・前進・前進しながら曲がる動きの中から、旋回量 + 距離が最も小さく、抜け出した先で padding + 0.1 m の余裕が取れる動きを選んで抜け出します。センサで見えない段差や地図に描いた壁もここで避けられます。
       - 候補は「その場で旋回 → 直進」「前進しながら曲がる」「少し曲がってから直進 (横へずれる)」。選んだ経路は点列としてたどります (pure pursuit)。
       - 途中で車体が lethal に近づく・重なりが広がる動き (壁を突き抜ける、曲がるときに後部を食い込ませる) は使いません。後ろは見えないため後退もしません。
@@ -144,10 +147,10 @@ Nav2のアクションクライアントとして動作し、ウェイポイン�
         - MarkerArray: `/initial_motion/markers_2d` (上と同じ内容を LINE_STRIP・ARROW・TEXT で)
         - GridCells: `/initial_motion/points_cells` (初期化中に判断に使った障害物の点. 橙など)
         - GridCells: `/initial_motion/lethal_cells` (抜け出しのときの lethal セル. 赤など)
-3.  **走行中の復旧 (`check_recovery_needed` / `run_recovery`)**: 走行中に次のことが起きたら止まって復旧し、同じウェイポイントへゴールを送り直します。スタックしたときはどちらのモードでも行い、自己位置を見失ったときは localization モードだけで行います (gnss モードは `lost_recovery_in_gnss_mode` で有効にできます)。
+3.  **走行中の復旧 (`check_recovery_needed` / `run_recovery`)**: 走行中に次のことが起きたら止まって復旧し、同じウェイポイントへゴールを送り直します。既定では gnss モードでスタックしたときだけ行います。自己位置を見失ったときの復旧は gnss モードでは `lost_recovery_in_gnss_mode`、localization モードでの復旧 (見失ったとき・スタックしたとき) は `recovery_in_localization_mode` で有効にできます。localization モードで復旧しない場合も、ゴールが ABORTED になったら同じウェイポイントへゴールを送り直します。
     - 自己位置を見失った: gnss モードは `/rsf/rsf_odom_type` が `GNSS (switch)` / `LIO (switch)` (good_odom_types) 以外のまま 2 秒 (`LIO raw` のほか、`LIO ( gnss is abnormal )` などの誤差が溜まっていく状態も含む)、localization モードは地図との照合 (`/localization/registration_converged`) が 3 回続けて失敗。戻るまで待ち (gnss は既定で点群を見て障害物を避けながら進み、localization は止まる)、戻ったら記憶と costmap を消して抜け出してから走り出します。見失っている間は RViz に `[RELOCALIZE]` と表示します。
     - スタックした: Nav2 のゴールが ABORTED になった (リカバリを使い切った)、または `stuck_time` 秒のあいだ目指しているウェイポイントに `stuck_distance` 以上近づかなかった (Nav2 が経路を作れずにリカバリの後退・旋回を繰り返している場合も含む)。obstacle_monitor が人などで止めている間 (`WAIT_BLOCKED`)・stop / wait 属性・一時停止中は数えません。記憶と costmap を消し、global_costmap で動けない位置なら抜け出します (同じウェイポイントで `stuck_max_retries` 回まで)。
-    - localization モードでも、起動時に global_costmap で動けない位置なら抜け出してから走り出します。
+    - localization モードでは、起動時の global_costmap で動けない位置かの確認と抜け出し (RViz の `STUCK` / `not stuck` 表示) も既定でしません (`recovery_in_localization_mode` が true のときだけ行います)。
 4.  **ナビゲーション実行 (`main_loop`)**:
     - 順番にNav2へゴールを送信します。
     - 独自の到着判定ロジックを持ち、Nav2の判定とは別に、設定された `xy_tolerance` と `yaw_tolerance` に基づいて到着を確認します。
