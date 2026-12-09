@@ -457,7 +457,7 @@ class Nav2WaypointManager(Node):
     ZONE_FIELDS = (
         'stop_distance', 'stop_distance_back', 'path_clearance_left', 'path_clearance_right',
         'min_blocking_cells', 'deadband_left_ratio', 'deadband_right_ratio', 'costmap_margin',
-        'lookahead', 'lookbehind',
+        'lookahead', 'lookbehind', 'avoid', 'avoid_wait',
     )
 
     def zone_request(self):
