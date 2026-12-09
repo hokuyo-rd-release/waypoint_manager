@@ -85,6 +85,12 @@ class Nav2WaypointManager(Node):
         # wait 属性で待機中のウェイポイント番号 (-1 = 待機していない)。RViz の開始ボタンパネルが使う
         self.waiting_pub = self.create_publisher(Int32, 'waiting_waypoint', LATCHED_QOS)
         self.waiting_pub.publish(Int32(data=-1))
+        # /pause_waypoint で一時停止中か。一時停止中は Nav2 のゴールをキャンセルしたままにし、
+        # /resume_waypoint を受けたら止まる前に目指していたウェイポイントへのゴールを送り直す
+        self.paused = False
+        # 一時停止中に目指していたウェイポイント番号 (-1 = 一時停止していない)。waiting_waypoint と同じく後から接続しても受け取れる
+        self.paused_pub = self.create_publisher(Int32, 'paused_waypoint', LATCHED_QOS)
+        self.paused_pub.publish(Int32(data=-1))
 
 
         self.original_speed = self.declare_parameter('original_speed', 0.56).value
@@ -109,6 +115,11 @@ class Nav2WaypointManager(Node):
         self.skip_command_sub = self.create_subscription(Empty, '/skip_waypoint', self.skip_command_callback, 10)
         # wait 属性のウェイポイントで停止中に受け取ると、停止を解除して次のウェイポイントへ進む
         self.start_waypoint_sub = self.create_subscription(Empty, '/start_waypoint', self.start_waypoint_callback, 10)
+        # ウェイポイントの途中で止めて待機する (一時停止) / 再開する.
+        # /wizurg/stop_cmd_vel は速度を 0 にするだけでゴールが残るため、長く止まると Nav2 の progress checker と
+        # リカバリの上限で NavigateToPose が ABORTED になる。こちらはゴールをキャンセルするので何分待ってもよい
+        self.pause_waypoint_sub = self.create_subscription(Empty, '/pause_waypoint', self.pause_waypoint_callback, 10)
+        self.resume_waypoint_sub = self.create_subscription(Empty, '/resume_waypoint', self.resume_waypoint_callback, 10)
 
         self.load_waypoints_from_json()
         self.wait_for_stable_odometry_switch_type()
@@ -367,6 +378,12 @@ class Nav2WaypointManager(Node):
             self.shutdown_flag.set() # メインループを終了させる
             return
 
+        # 受理の応答を待っている間に /pause_waypoint を受けていた場合は、受理されたゴールをすぐにキャンセルする
+        if self.paused:
+            self.get_logger().info('Goal accepted while paused. Canceling it.')
+            self.goal_handle.cancel_goal_async()
+            return
+
         self.get_logger().info('Goal accepted. Starting custom arrival check...')
         self.is_navigating = True
         self.navigation_start_time = self.get_clock().now()
@@ -383,6 +400,41 @@ class Nav2WaypointManager(Node):
             self.reset_attribute_state()
         else:
             self.get_logger().info("Start command received but not waiting at a waypoint. Ignored.")
+
+    def pause_waypoint_callback(self, msg):
+        if self.paused:
+            self.get_logger().info("Pause command received but already paused. Ignored.")
+            return
+        # wait 属性で待機中はもともとゴールを持っていないので、一時停止する必要がない
+        if self.current_attr_type == "wait":
+            self.get_logger().info("Pause command received but waiting at a waypoint (wait attribute). Ignored.")
+            return
+        if self.current_waypoint_index >= len(self.waypoints):
+            self.get_logger().info("Pause command received but no waypoint to navigate. Ignored.")
+            return
+
+        self.get_logger().info(
+            f"Pause command received. Canceling the goal for waypoint {self.current_waypoint_index}. "
+            "Publish std_msgs/Empty to /resume_waypoint to resume.")
+        self.paused = True
+        # ゴールをキャンセルすると Nav2 (controller_server / behavior_server) が速度 0 を出して止まる.
+        # cmdvel_stopper の stop/start/slow には触れないので、stop・slow などの属性の状態はそのまま残る
+        if self.is_navigating and self.goal_handle:
+            self.goal_handle.cancel_goal_async()
+        # 受理の応答待ちのゴールは goal_response_callback でキャンセルする
+        self.is_navigating = False
+        self.arrival_check_count = 0
+        # 再開したら同じウェイポイントを目指すので、current_waypoint_index と目標マーカーはそのまま残す
+        self.paused_pub.publish(Int32(data=self.current_waypoint_index))
+
+    def resume_waypoint_callback(self, msg):
+        if not self.paused:
+            self.get_logger().info("Resume command received but not paused. Ignored.")
+            return
+        self.get_logger().info(f"Resume command received. Resending the goal for waypoint {self.current_waypoint_index}.")
+        self.paused = False
+        self.paused_pub.publish(Int32(data=-1))
+        # ゴールは main_loop が送り直す (受理されたときに navigation_start_time もリセットされる)
 
     def skip_current_waypoint(self):
         # マーカー削除
@@ -528,6 +580,13 @@ class Nav2WaypointManager(Node):
             self.reload_zone_overrides()
         # wait で止まっている間も出し続ける (止まっている間の検出範囲もその区間の属性で決まる)
         self.zone_pub.publish(String(data=self.zone_request()))
+
+        # /pause_waypoint で一時停止中はゴールを送らず、/resume_waypoint を待つ
+        if self.paused:
+            self.get_logger().info(
+                f"Paused before waypoint {self.current_waypoint_index}. Publish std_msgs/Empty to /resume_waypoint to resume.",
+                throttle_duration_sec=5.0)
+            return
 
         # wait 属性で停止中は次のゴールを送らず、/start_waypoint を待つ
         if self.current_attr_type == "wait":

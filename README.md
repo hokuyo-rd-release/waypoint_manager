@@ -80,6 +80,7 @@ Nav2のアクションクライアントとして動作し、ウェイポイン�
 | `/wizurg/stop_cmd_vel` | `std_msgs/Empty` | 停止指令（属性 `stop` / `wait` 時など）。 |
 | `/wizurg/start_cmd_vel` | `std_msgs/Empty` | 再開指令（属性 `normal` 時など）。 |
 | `/wizurg/slow_cmd_vel` | `std_msgs/Float32` | 減速指令（属性 `slow` 時）。 |
+| `paused_waypoint` | `std_msgs/Int32` | `/pause_waypoint` で一時停止中に目指していたウェイポイント番号（-1 = 一時停止していない）。TRANSIENT_LOCAL。 |
 
 #### トピック (Subscribers)
 
@@ -88,6 +89,8 @@ Nav2のアクションクライアントとして動作し、ウェイポイン�
 | `/rsf/rsf_odom_type` | `std_msgs/String` | オドメトリのスイッチタイプ監視用 (`use_gnss_switch` が True の場合)。 |
 | `/skip_waypoint` | `std_msgs/Empty` | 走行中に受け取ると、現在のウェイポイントをスキップする。 |
 | `/start_waypoint` | `std_msgs/Empty` | 属性 `wait` のウェイポイントで停止中に受け取ると、停止を解除して次のウェイポイントへ進む。停止中以外は無視する。 |
+| `/pause_waypoint` | `std_msgs/Empty` | 走行中に受け取ると、Nav2 のゴールをキャンセルして一時停止し、`/resume_waypoint` を待つ。ゴールを持たないので、何分待っても NavigateToPose が ABORTED にならない。`wait` 属性で待機中・一時停止中は無視する。 |
+| `/resume_waypoint` | `std_msgs/Empty` | 一時停止中に受け取ると、止まる前に目指していたウェイポイントへのゴールを送り直す。一時停止中以外は無視する。 |
 
 #### アクションクライアント
 
@@ -109,6 +112,11 @@ Nav2のアクションクライアントとして動作し、ウェイポイン�
       ```
     - `slow`: 指定速度に減速します（`/wizurg/slow_cmd_vel` をPublish）。
     - `normal`: 通常速度に戻ります。
+5.  **一時停止 (`/pause_waypoint` / `/resume_waypoint`)**: ウェイポイントの途中で止めたいときに使います。`/wizurg/stop_cmd_vel` は速度を 0 にするだけで Nav2 のゴールが残るため、長く止めると progress checker とリカバリの上限によって NavigateToPose が ABORTED になります。`/pause_waypoint` はゴールをキャンセルして待機し、`/resume_waypoint` で同じウェイポイントへのゴールを送り直します。cmdvel_stopper（stop / start / slow）には触れないので、`stop`・`slow` などの属性の状態はそのまま残ります。
+      ```bash
+      ros2 topic pub --once /pause_waypoint std_msgs/msg/Empty "{}"   # 一時停止
+      ros2 topic pub --once /resume_waypoint std_msgs/msg/Empty "{}"  # 再開
+      ```
 
 ## 実行方法
 
