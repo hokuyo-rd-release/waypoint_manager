@@ -74,7 +74,8 @@ Nav2のアクションクライアントとして動作し、ウェイポイン�
 | `initialize_slow_distance` | double | `2.0` | 前方の空きがこれ未満なら減速し、これ以上空いた向きへ早めに避ける [m] |
 | `initialize_max_angular` | double | `0.4` | 初期化動作時の最大角速度 [rad/s] |
 | `initialize_footprint` | double[] | `[-0.535, 0.195, 0.29]` | 車体の後端 x・前端 x・半幅 [m] (base_link 基準) |
-| `initialize_memory_frame` / `initialize_memory_time` | string / double | `"map"` / `10.0` | 見えなくなった (真横・後ろの) 点を覚えておく座標系と時間 [s] |
+| `initialize_odom_topic` | string | `"/rsf/lio_imu_rate_odom"` | 初期化中 (と見失っている間) の自己位置を取る LIO のオドメトリ。初期化中の map -> base_link の TF は位置が GNSS 由来・向きが LIO 由来で食い違うため、点の記憶と元の進路に戻る処理はこの座標系で行う。届かないときは下の座標系の TF を使う |
+| `initialize_memory_frame` / `initialize_memory_time` | string / double | `"map"` / `10.0` | オドメトリが届かないときに使う座標系と、見えなくなった (真横・後ろの) 点を覚えておく時間 [s] |
 | `initialize_ground_z`, `initialize_min_obstacle_height`, `initialize_max_obstacle_height`, `initialize_max_range` | double | `-0.068`, `0.10`, `1.5`, `6.0` | 点群から障害物とする点の範囲 (obstacle_monitor と同じ考え方) |
 | `initialize_clear_costmaps` | bool | `True` | 初期化が終わったら obstacle_monitor の記憶と local / global costmap を消してから走り出す |
 | `initialize_min_range` | double | `0.3` | センサからの水平距離がこれ未満の点は捨てる [m] (反射なしの点が (0,0,0) で入るため) |
@@ -82,7 +83,18 @@ Nav2のアクションクライアントとして動作し、ウェイポイン�
 | `initialize_costmap_topic` | string | `"/global_costmap/costmap"` | 抜け出しの判定に使う costmap (OccupancyGrid) |
 | `initialize_costmap_wait` | double | `5.0` | 消去後の costmap が届くのを待つ時間 [s] |
 | `initialize_footprint_padding` | double | `0.1` | Nav2 の `footprint_padding` と同じ値にする [m] |
-| `initialize_escape_speed` / `initialize_escape_max_distance` | double | `0.15` / `2.0` | 抜け出すときの速度 [m/s] と、最も遠くまで進む距離 [m] |
+| `initialize_escape_speed` / `initialize_escape_max_distance` | double | `0.15` / `3.0` | 抜け出すときの速度 [m/s] と、最も遠くまで進む距離 [m] |
+| `recovery_enable` | bool | `True` | 走行中に自己位置を見失ったとき・スタックしたときに復旧する |
+| `lost_recovery_in_gnss_mode` | bool | `False` | gnss モード (`use_gnss_switch`) でも、自己位置を見失ったときの復旧をする。既定ではしない (スタックしたときの復旧はどちらのモードでも行う) |
+| `good_odom_types` | string[] | `["GNSS (switch)", "LIO (switch)"]` | gnss モード: `/rsf/rsf_odom_type` がこれら以外 (`LIO raw`、`LIO ( gnss is abnormal )` など) なら見失った、これらのどれかなら戻った (大文字小文字・空白の違いは無視) |
+| `lost_hold_time` / `recovered_hold_time` | double | `2.0` / `2.0` | gnss モード: 上の状態がこの時間続いたら見失った / 戻ったとする [s] |
+| `loc_converged_topic` | string | `"/localization/registration_converged"` | localization モード: 地図との照合が収束したか (simple_fastlio_localization が出す) |
+| `loc_lost_count` / `loc_recovered_count` | int | `3` / `2` | localization モード: 照合がこの回数続けて失敗 / 収束したら見失った / 戻ったとする |
+| `relocalize_motion` | string | `"auto"` | 見失っている間の動き。`avoid`: 点群を見て障害物を避けながら進む / `stop`: 止まって待つ / `auto`: gnss は avoid、localization は stop |
+| `relocalize_timeout` | double | `60.0` | `avoid` で進むのはこの時間まで。過ぎたら止まって待ち続ける [s] |
+| `stuck_time` / `stuck_distance` | double | `30.0` / `0.3` | この時間のあいだ、目指しているウェイポイントにこの距離以上近づかなければスタックとする [s] / [m] (Nav2 のリカバリで後退・旋回しても、近づいていなければ数える) |
+| `stuck_max_retries` | int | `3` | 同じウェイポイントで抜け出しを試す回数。超えたら costmap の消去とゴールの送り直しだけ |
+| `recovery_backoff` | double | `5.0` | 抜け出しを諦めたあと、ゴールを送り直すまで待つ時間 [s] |
 | `original_speed` | double | `0.56` | `normal` 属性時に復帰する速度 [m/s] |
 
 #### トピック (Publishers)
@@ -117,24 +129,30 @@ Nav2のアクションクライアントとして動作し、ウェイポイン�
 1.  **ウェイポイントの読み込み**: 指定されたJSONファイルからウェイポイントと属性を読み込みます。
 2.  **初期化動作 (`wait_for_stable_odometry_switch_type`)**: `use_gnss_switch` が有効な場合、オドメトリタイプが "LIO raw" 以外になるまで待機し、その間ゆっくり進みます (`src/initial_motion.py`)。
     - 初期化中は地図上の向きが当てにならないため、地図・costmap は使わず、3D 点群を base_link に直した点だけで進む向きを決めます。
-    - 正面から左右 60° までの向きごとに、車体の幅 + 左右の余裕 (`initialize_side_margin`) の帯の空き距離を求め、前方 `initialize_slow_distance` 以上空いた向きのうち最も曲がらない向きへ進みます (GNSS で向きを求めやすいよう、空いていればまっすぐ進む)。壁や障害物から左右に余裕を取るため、初期化後に車体が costmap の膨張域にかかって動けなくなるのを防ぎます。
+    - 正面から左右 60° までの向きごとに、車体の幅 + 左右の余裕 (`initialize_side_margin`) の帯の空き距離を求め、前方 `initialize_slow_distance` 以上空いた向きのうち、元の進路 (初期動作を始めたときの位置と向きの直線) の先へ戻る向き (2 m 先で線に合流する向き。進路から最大 45°) に最も近い向きへ進みます。障害物を避けたあとは進路の線に戻り、元の向きで進みます (GNSS で向きを求めやすいよう、なるべく同じ線の上をまっすぐ進む)。行き止まりでその場で旋回したときだけ、旋回し終えて進み出した位置と向きを新しい進路にします。壁や障害物から左右に余裕を取るため、初期化後に車体が costmap の膨張域にかかって動けなくなるのを防ぎます。
     - 指令は 2 秒先まで車体の軌跡をなぞって当たらないことを確かめてから出します (曲がるときに後部が外へ振れる分も含む)。進めないときはその場で旋回できる場合だけ旋回し、それもできなければ止まって待ちます。
     - 初期化が終わると止まり、`/obstacle_monitor/clear_memory` と Nav2 の `clear_entirely_*_costmap` で、初期化中に溜まった (切替で位置のずれた) 障害物を消してから走り出します。
     - そのあと (自己位置が正しくなったので) global_costmap で動けない位置か確かめます。footprint (+ padding) が lethal にかかっている (DWB が動けない) か、中心と周り 8 セルがすべて inscribed 以上 (NavFn がプランを作れない) なら、旋回・前進・前進しながら曲がる動きの中から、旋回量 + 距離が最も小さく、抜け出した先で padding + 0.1 m の余裕が取れる動きを選んで抜け出します。センサで見えない段差や地図に描いた壁もここで避けられます。
+      - 候補は「その場で旋回 → 直進」「前進しながら曲がる」「少し曲がってから直進 (横へずれる)」。選んだ経路は点列としてたどります (pure pursuit)。
       - 途中で車体が lethal に近づく・重なりが広がる動き (壁を突き抜ける、曲がるときに後部を食い込ませる) は使いません。後ろは見えないため後退もしません。
+      - 車体が lethal に 0.1 m 以上深く重なっているとき (地図に描いた太い帯の中に入った、自己位置がずれたなど) は、車体が実際に物の中に入ることはないので、重なっている lethal の塊は実在しないとみなし、ロボットから 2 m 以内の部分を無視して抜け出す経路を探します (抜け出した先は元の costmap で余裕を取る)。浅い重なりは costmap のセルの粗さによることがあるため、細い壁を突き抜けないよう厳しく判定します。
       - 動いている間は点群でも当たらないことを確かめ、当たりそうなら止めます。安全な動きが見つからないとき (壁に数 cm まで寄っているときなど) はそのまま走り出し、Nav2 のリカバリに任せます。
     - 様子は RViz の `/initial_motion/markers` (MarkerArray) で見られます (nav2_view.rviz の「Initial Motion (gnss switch)」)。中身は `src/initial_motion_viz.py`。
-      - 初期化中 (base_link): 候補の向きごとの空き距離 (緑 = 十分空いている / 黄 = 進めるが近い / 赤 = 進めない)、選んだ向き (水色の矢印)、車体の幅 + 左右の余裕の帯 (水色の枠)、いまの指令で 2 秒先までの車体 (白)、判断に使った障害物の点 (橙)、状態の文字。
-      - 抜け出し (map): 周りの lethal セル (赤)、いまの footprint + padding (動けなければ赤)、抜け出す経路 (青) と抜け出した先 (緑. 外側の線は padding + 余裕)、状態の文字 (STUCK / DONE / ABORTED)。30 秒残ります。
+      - 初期化中 (base_link): 検出している障害物 (0.1 m ごとの柱。車体からの距離で 赤 = 0.6 m 未満 / 橙 = 1.5 m 未満 / 黄 = それより遠い)、通ろうとしている経路 (選んだ向きへ向きを合わせながら進む経路を、空き距離 (最大 4 m) まで車体の幅の帯で水色に塗り、中心線と 0.5 m ごとの車体 (白) を重ねる)、空いている範囲 (候補の向きの扇形。緑 = 十分空いている / 黄 = 進めるが近い / 赤 = 進めない)、選んだ向き (水色の矢印)、車体の幅 + 左右の余裕の帯 (水色の枠)、状態の文字。マーカーの時刻は 0 (最新の TF で描く) なので、RViz とシミュレーション時刻が違っても表示されます。
+      - 抜け出し (map): 周りの lethal セル (赤)、いまの footprint + padding (動けなければ赤)、抜け出すときに車体が通る範囲 (青く塗る)、抜け出す経路 (青) と抜け出した先 (緑. 外側の線は padding + 余裕)、状態の文字 (STUCK / DONE / ABORTED)。30 秒残ります。
       - vizanti では次のウィジェットを追加します (vizanti は LINE_LIST / POINTS を描けないため、描ける形に直したものを別のトピックで出します。購読者がいるときだけ出ます)。
         - MarkerArray: `/initial_motion/markers_2d` (上と同じ内容を LINE_STRIP・ARROW・TEXT で)
         - GridCells: `/initial_motion/points_cells` (初期化中に判断に使った障害物の点. 橙など)
         - GridCells: `/initial_motion/lethal_cells` (抜け出しのときの lethal セル. 赤など)
-3.  **ナビゲーション実行 (`main_loop`)**:
+3.  **走行中の復旧 (`check_recovery_needed` / `run_recovery`)**: 走行中に次のことが起きたら止まって復旧し、同じウェイポイントへゴールを送り直します。スタックしたときはどちらのモードでも行い、自己位置を見失ったときは localization モードだけで行います (gnss モードは `lost_recovery_in_gnss_mode` で有効にできます)。
+    - 自己位置を見失った: gnss モードは `/rsf/rsf_odom_type` が `GNSS (switch)` / `LIO (switch)` (good_odom_types) 以外のまま 2 秒 (`LIO raw` のほか、`LIO ( gnss is abnormal )` などの誤差が溜まっていく状態も含む)、localization モードは地図との照合 (`/localization/registration_converged`) が 3 回続けて失敗。戻るまで待ち (gnss は既定で点群を見て障害物を避けながら進み、localization は止まる)、戻ったら記憶と costmap を消して抜け出してから走り出します。見失っている間は RViz に `[RELOCALIZE]` と表示します。
+    - スタックした: Nav2 のゴールが ABORTED になった (リカバリを使い切った)、または `stuck_time` 秒のあいだ目指しているウェイポイントに `stuck_distance` 以上近づかなかった (Nav2 が経路を作れずにリカバリの後退・旋回を繰り返している場合も含む)。obstacle_monitor が人などで止めている間 (`WAIT_BLOCKED`)・stop / wait 属性・一時停止中は数えません。記憶と costmap を消し、global_costmap で動けない位置なら抜け出します (同じウェイポイントで `stuck_max_retries` 回まで)。
+    - localization モードでも、起動時に global_costmap で動けない位置なら抜け出してから走り出します。
+4.  **ナビゲーション実行 (`main_loop`)**:
     - 順番にNav2へゴールを送信します。
     - 独自の到着判定ロジックを持ち、Nav2の判定とは別に、設定された `xy_tolerance` と `yaw_tolerance` に基づいて到着を確認します。
     - ウェイポイント通過判定（スキップ機能）を実装しており、経路上でウェイポイントを通り過ぎた場合、次のウェイポイントへ自動的に切り替えます。
-4.  **属性処理 (`process_waypoint_attribute`)**:
+5.  **属性処理 (`process_waypoint_attribute`)**:
     - `stop`: 指定時間停止します。
     - `wait`: 到着後に停止したまま待機し、`/start_waypoint` (`std_msgs/Empty`) を受け取ると次のウェイポイントへ進みます。待機中は次のゴールを Nav2 に送りません。
       ```bash
@@ -142,7 +160,7 @@ Nav2のアクションクライアントとして動作し、ウェイポイン�
       ```
     - `slow`: 指定速度に減速します（`/wizurg/slow_cmd_vel` をPublish）。
     - `normal`: 通常速度に戻ります。
-5.  **一時停止 (`/pause_waypoint` / `/resume_waypoint`)**: ウェイポイントの途中で止めたいときに使います。`/wizurg/stop_cmd_vel` は速度を 0 にするだけで Nav2 のゴールが残るため、長く止めると progress checker とリカバリの上限によって NavigateToPose が ABORTED になります。`/pause_waypoint` はゴールをキャンセルして待機し、`/resume_waypoint` で同じウェイポイントへのゴールを送り直します。cmdvel_stopper（stop / start / slow）には触れないので、`stop`・`slow` などの属性の状態はそのまま残ります。
+6.  **一時停止 (`/pause_waypoint` / `/resume_waypoint`)**: ウェイポイントの途中で止めたいときに使います。`/wizurg/stop_cmd_vel` は速度を 0 にするだけで Nav2 のゴールが残るため、長く止めると progress checker とリカバリの上限によって NavigateToPose が ABORTED になります。`/pause_waypoint` はゴールをキャンセルして待機し、`/resume_waypoint` で同じウェイポイントへのゴールを送り直します。cmdvel_stopper（stop / start / slow）には触れないので、`stop`・`slow` などの属性の状態はそのまま残ります。
       ```bash
       ros2 topic pub --once /pause_waypoint std_msgs/msg/Empty "{}"   # 一時停止
       ros2 topic pub --once /resume_waypoint std_msgs/msg/Empty "{}"  # 再開

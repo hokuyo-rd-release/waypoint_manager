@@ -1,16 +1,23 @@
 """gnss-lio-switch の初期動作の可視化 (RViz の MarkerArray).
 
 初期化中 (frame = base_link. 地図上の向きが定まらない間もロボットに対して正しく描ける):
-  ns init_candidates : 候補の向きごとの空き距離 (車体の前端から). 緑 = slow_distance 以上空いている,
+  ns init_obstacles  : 検出している障害物 (0.1 m のセルごとの柱. 見えなくなっても覚えている点を含む).
+                       車体からの距離で 赤 = stop_distance 未満 / 橙 = 1.5 m 未満 / 黄 = それより遠い
+  ns init_route      : 通ろうとしている経路. 選んだ向きへ向きを合わせながら進んだときの経路を、選んだ向きの
+                       空き距離 (最大 4 m) まで、車体の幅の帯で水色に塗る (その場で旋回するときは 4 秒分)
+  ns init_route_line : その中心線 (水色の太線)
+  ns init_trajectory : その経路上の 0.5 m ごとの車体の外形 (白)
+  ns init_free_area  : 空いている範囲 (候補の向きの扇形を塗る). 緑 = slow_distance 以上空いている,
                        黄 = 進めるが近い, 赤 = stop_distance 未満で進めない
+  ns init_candidates : 候補の向きごとの空き距離 (車体の前端から. 線. 色は上と同じ)
   ns init_chosen     : 選んだ向き (水色の矢印)
   ns init_band       : 選んだ向きの帯 (車体の幅 + 左右の余裕). この中に障害物が入らないように進む
-  ns init_trajectory : いまの指令 (v, w) で 2 秒先までの車体の外形 (0.5 秒ごと. 白)
-  ns init_points     : 判断に使った障害物の点 (見えている点と、見えなくなっても覚えている点. 橙)
-  ns init_status     : 状態の文字 (RViz は日本語を描けないため英語)
+  ns init_status     : 状態の文字 (RViz は日本語を描けないため英語). [INIT] 初期化中 / [RELOCALIZE] 走行中に自己位置を
+                       見失って戻るのを待っている間 / [ESCAPING] 抜け出し中の点群の当たり判定
 初期化後の抜け出し (frame = global_costmap の frame. 自己位置が正しくなってから):
   ns escape_lethal   : ロボットの周りの lethal セル (赤)
   ns escape_start    : いまの footprint (+ padding). 動けない位置なら赤
+  ns escape_route    : 抜け出すときに車体が通る範囲 (青く塗る)
   ns escape_path     : 抜け出す経路の車体の外形 (青) と、抜け出した先 (緑. 外側の線は padding + 余裕)
   ns escape_status   : 状態の文字
 
@@ -22,12 +29,14 @@ vizanti 用 (購読者がいるときだけ出す):
 import math
 
 from builtin_interfaces.msg import Duration as DurationMsg
+from builtin_interfaces.msg import Time as TimeMsg
 from geometry_msgs.msg import Point
 from std_msgs.msg import ColorRGBA
 from visualization_msgs.msg import Marker, MarkerArray
 
-INIT_NS = ('init_candidates', 'init_chosen', 'init_band', 'init_trajectory', 'init_points', 'init_status')
-ESCAPE_NS = ('escape_lethal', 'escape_start', 'escape_path', 'escape_status')
+INIT_NS = ('init_free_area', 'init_candidates', 'init_chosen', 'init_band', 'init_route', 'init_route_line',
+           'init_trajectory', 'init_obstacles', 'init_status')
+ESCAPE_NS = ('escape_lethal', 'escape_start', 'escape_route', 'escape_path', 'escape_status')
 
 
 def _color(r, g, b, a=1.0):
@@ -39,9 +48,11 @@ def _pt(x, y, z=0.05):
 
 
 def _marker(frame, stamp, ns, mtype, lifetime, mid=0):
+    # stamp は 0 (最新の TF で描く) にする. RViz と waypoint_manager で時計 (実時刻 / シミュレーション時刻) が
+    # 違っても、TF を引けずにマーカーが捨てられないように
     m = Marker()
     m.header.frame_id = frame
-    m.header.stamp = stamp
+    m.header.stamp = TimeMsg()
     m.ns = ns
     m.id = mid
     m.type = mtype
@@ -79,61 +90,127 @@ def delete_markers(frame, stamp, namespaces):
     return arr
 
 
-def init_markers(planner, frame, stamp, status, lifetime=0.5):
+def _ribbon(m, poses, x0, x1, hw, z=0.03):
+    """姿勢の列に沿って、車体の幅 (横 -hw〜hw) の帯を TRIANGLE_LIST で塗る. 最初の姿勢では後端 x0 から、
+    最後の姿勢では前端 x1 まで延ばす"""
+    if len(poses) < 2:
+        return
+    def edge(p, ax):
+        x, y, yaw = p
+        c, s = math.cos(yaw), math.sin(yaw)
+        return (_pt(x + c * ax + s * hw, y + s * ax - c * hw, z), _pt(x + c * ax - s * hw, y + s * ax + c * hw, z))
+    edges = [edge(poses[0], x0)] + [edge(p, 0.0) for p in poses[1:-1]] + [edge(poses[-1], x1)]
+    for (ar, al), (br, bl) in zip(edges[:-1], edges[1:]):
+        m.points += [ar, al, bl, ar, bl, br]
+
+
+def init_markers(planner, frame, stamp, status, lifetime=0.5, label="INIT", route_length=4.0):
     """初期化中の判断 (planner.debug) を MarkerArray にする. frame はロボットの座標系 (base_link)."""
+    import numpy as np
     d = getattr(planner, 'debug', None)
     arr = MarkerArray()
     fx = planner.max_x  # 車体の前端
+    green, yellow, red = _color(0.2, 0.9, 0.3, 0.8), _color(1.0, 0.85, 0.1, 0.8), _color(1.0, 0.2, 0.2, 0.8)
     if d is not None and d.get('free') is not None:
         free = d['free']
+        heads = d['headings']
+        cols = [green if f >= planner.slow_distance else yellow if f >= planner.stop_distance else red for f in free]
+        # 空いている範囲 (扇形を塗る). 隣り合う候補の空き距離の短い方まで
+        area = _marker(frame, stamp, 'init_free_area', Marker.TRIANGLE_LIST, lifetime)
+        area.scale.x = area.scale.y = area.scale.z = 1.0
+        for k in range(len(heads) - 1):
+            f = min(free[k], free[k + 1])
+            c = cols[k] if free[k] <= free[k + 1] else cols[k + 1]
+            c = _color(c.r, c.g, c.b, 0.18)
+            area.points += [_pt(fx, 0.0, 0.01), _pt(fx + f * math.cos(heads[k]), f * math.sin(heads[k]), 0.01),
+                            _pt(fx + f * math.cos(heads[k + 1]), f * math.sin(heads[k + 1]), 0.01)]
+            area.colors += [c, c, c]
+        arr.markers.append(area)
+        # 候補の向きごとの空き距離 (線)
         cand = _marker(frame, stamp, 'init_candidates', Marker.LINE_LIST, lifetime)
-        cand.scale.x = 0.02
-        for th, f in zip(d['headings'], free):
-            c = (_color(0.2, 0.9, 0.3, 0.8) if f >= planner.slow_distance else
-                 _color(1.0, 0.85, 0.1, 0.8) if f >= planner.stop_distance else _color(1.0, 0.2, 0.2, 0.8))
-            cand.points += [_pt(fx, 0.0), _pt(fx + f * math.cos(th), f * math.sin(th))]
+        cand.scale.x = 0.015
+        for th, f, c in zip(heads, free, cols):
+            cand.points += [_pt(fx, 0.0, 0.02), _pt(fx + f * math.cos(th), f * math.sin(th), 0.02)]
             cand.colors += [c, c]
         arr.markers.append(cand)
         i = d.get('chosen')
         chosen = _marker(frame, stamp, 'init_chosen', Marker.ARROW, lifetime)
         band = _marker(frame, stamp, 'init_band', Marker.LINE_LIST, lifetime)
         if i is not None:
-            th, f = float(d['headings'][i]), float(free[i])
-            chosen.points = [_pt(fx, 0.0, 0.1), _pt(fx + f * math.cos(th), f * math.sin(th), 0.1)]
-            chosen.scale.x, chosen.scale.y, chosen.scale.z = 0.06, 0.15, 0.2
-            chosen.color = _color(0.1, 0.8, 1.0, 0.9)
-            # 帯: 選んだ向きに、車体の幅 + 左右の余裕で延ばした長方形 (base_link を中心に回した向き)
+            th, f = float(heads[i]), float(free[i])
+            chosen.points = [_pt(fx, 0.0, 0.15), _pt(fx + f * math.cos(th), f * math.sin(th), 0.15)]
+            chosen.scale.x, chosen.scale.y, chosen.scale.z = 0.05, 0.15, 0.2
+            chosen.color = _color(0.1, 0.8, 1.0, 0.7)
+            # 選んだ向きの帯: 車体の幅 + 左右の余裕. この中に障害物が入らないように進む
             band.scale.x = 0.02
             band.color = _color(0.1, 0.8, 1.0, 0.6)
-            hw = planner.half_width + d['margin']
-            _rect_lines(band, 0.0, 0.0, th, 0.0, fx + f, hw)
+            _rect_lines(band, 0.0, 0.0, th, 0.0, fx + f, planner.half_width + d['margin'])
         else:
             chosen.action = Marker.DELETE
             band.action = Marker.DELETE
         arr.markers += [chosen, band]
-    # いまの指令で 2 秒先までの車体
+    # 通ろうとしている経路: 選んだ向きへ向きを合わせながら (planner と同じ角速度の決め方で) 進んだときの経路を、
+    # 選んだ向きの空き距離 (最大 route_length m) まで. 車体の幅の帯で塗り、中心線と 0.5 m ごとの車体を描く.
+    # 進む向きがない (その場で旋回 / 止まる) ときは、いまの指令で 4 秒分
     v, w = d['cmd'] if d is not None else (0.0, 0.0)
+    route = _marker(frame, stamp, 'init_route', Marker.TRIANGLE_LIST, lifetime)
+    route.scale.x = route.scale.y = route.scale.z = 1.0
+    route.color = _color(0.1, 0.8, 1.0, 0.35)
+    line = _marker(frame, stamp, 'init_route_line', Marker.LINE_STRIP, lifetime)
+    line.scale.x = 0.05
+    line.color = _color(0.1, 0.9, 1.0, 1.0)
     traj = _marker(frame, stamp, 'init_trajectory', Marker.LINE_LIST, lifetime)
-    traj.scale.x = 0.015
-    traj.color = _color(1.0, 1.0, 1.0, 0.7)
-    for (x, y, yaw) in planner.predict(v, w)[1:]:
-        _rect_lines(traj, x, y, yaw, planner.min_x, planner.max_x, planner.half_width)
-    if not traj.points:
-        traj.action = Marker.DELETE
-    arr.markers.append(traj)
-    # 判断に使った点
-    pts = _marker(frame, stamp, 'init_points', Marker.POINTS, lifetime)
-    pts.scale.x = pts.scale.y = 0.06
-    pts.color = _color(1.0, 0.55, 0.0, 0.9)
+    traj.scale.x = 0.02
+    traj.color = _color(1.0, 1.0, 1.0, 0.8)
+    poses = []
+    if d is not None and d.get('chosen') is not None and abs(v) > 1e-3:
+        target = float(d['headings'][d['chosen']])
+        length = min(route_length, max(0.5, float(d['free'][d['chosen']])))
+        x = y = yaw = 0.0
+        step = 0.05  # [m]
+        poses.append((x, y, yaw))
+        for _ in range(int(length / step)):
+            wk = max(-planner.max_angular, min(planner.max_angular, planner.heading_gain * (target - yaw)))
+            yaw += wk * step / abs(v)
+            x += step * math.cos(yaw)
+            y += step * math.sin(yaw)
+            poses.append((x, y, yaw))
+        stride = int(round(0.5 / step))
+    elif abs(v) > 1e-3 or abs(w) > 1e-3:
+        poses = planner.predict(v, w, horizon=4.0, step=planner.sim_dt)
+        stride = max(1, int(round(1.0 / planner.sim_dt)))
+    if poses:
+        _ribbon(route, poses, planner.min_x, planner.max_x, planner.half_width)
+        line.points = [_pt(x, y, 0.05) for x, y, _ in poses]
+        for k in range(stride, len(poses), stride):
+            x, y, yaw = poses[k]
+            _rect_lines(traj, x, y, yaw, planner.min_x, planner.max_x, planner.half_width, 0.06)
+    for m in (route, line, traj):
+        if not m.points:
+            m.action = Marker.DELETE
+        arr.markers.append(m)
+    # 検出している障害物: 0.1 m のセルごとに柱で描く. 車体からの距離で色分け (赤 0.6 m 未満 / 橙 1.5 m 未満 / 黄)
+    obst = _marker(frame, stamp, 'init_obstacles', Marker.CUBE_LIST, lifetime)
+    obst.scale.x = obst.scale.y = 0.1
+    obst.scale.z = 0.4
     if d is not None and len(d['points']):
-        pts.points = [_pt(p[0], p[1], 0.08) for p in d['points'][:5000]]
+        p = np.asarray(d['points'])[:, :2]
+        keys = np.unique(np.floor(p / 0.1).astype(np.int64), axis=0)[:4000]
+        cx, cy = (keys[:, 0] + 0.5) * 0.1, (keys[:, 1] + 0.5) * 0.1
+        dx = np.maximum(np.maximum(planner.min_x - cx, cx - planner.max_x), 0.0)
+        dy = np.maximum(np.abs(cy) - planner.half_width, 0.0)
+        dist = np.hypot(dx, dy)
+        for x, y, dd in zip(cx, cy, dist):
+            obst.points.append(_pt(x, y, 0.2))
+            obst.colors.append(_color(1.0, 0.15, 0.15, 0.95) if dd < planner.stop_distance else
+                               _color(1.0, 0.55, 0.0, 0.9) if dd < 1.5 else _color(1.0, 0.9, 0.2, 0.8))
     else:
-        pts.action = Marker.DELETE
-    arr.markers.append(pts)
+        obst.action = Marker.DELETE
+    arr.markers.append(obst)
     mode = d['mode'] if d is not None else 'waiting'
     color = {'forward': _color(0.3, 1.0, 0.4), 'turn': _color(1.0, 0.85, 0.1)}.get(mode, _color(1.0, 0.3, 0.3))
     arr.markers.append(_text(frame, stamp, 'init_status', 0.0, 0.0, 1.4,
-                             f"[INIT] {status}\nv={v:.2f} m/s  w={w:+.2f} rad/s", color, lifetime))
+                             f"[{label}] {status}\nv={v:.2f} m/s  w={w:+.2f} rad/s", color, lifetime))
     return arr
 
 
@@ -158,6 +235,18 @@ def escape_markers(planner, frame, stamp, pose, seq, status, stuck, lifetime=10.
     p = planner.padding
     _rect_lines(start, x, y, yaw, planner.min_x - p, planner.max_x + p, planner.half_width + p, 0.08)
     arr.markers.append(start)
+    # 抜け出すときに車体が通る範囲 (塗る)
+    route = _marker(frame, stamp, 'escape_route', Marker.TRIANGLE_LIST, lifetime)
+    route.scale.x = route.scale.y = route.scale.z = 1.0
+    route.color = _color(0.3, 0.6, 1.0, 0.3)
+    if seq:
+        c0, s0 = math.cos(yaw), math.sin(yaw)
+        moving = [(x + c0 * dx - s0 * dy, y + s0 * dx + c0 * dy, yaw + dth) for dx, dy, dth, dist in seq if dist > 0.0]
+        _ribbon(route, [(x, y, moving[0][2] if moving else yaw)] + moving,
+                planner.min_x, planner.max_x, planner.half_width)
+    if not route.points:
+        route.action = Marker.DELETE
+    arr.markers.append(route)
     # 抜け出す経路と、抜け出した先
     path = _marker(frame, stamp, 'escape_path', Marker.LINE_LIST, lifetime)
     path.scale.x = 0.02
@@ -265,7 +354,7 @@ def _grid_cells(frame, stamp, xy, cell):
     from nav_msgs.msg import GridCells
     g = GridCells()
     g.header.frame_id = frame
-    g.header.stamp = stamp
+    g.header.stamp = TimeMsg()  # 最新の TF で描く
     g.cell_width = g.cell_height = float(cell)
     g.cells = [_pt(x, y, 0.0) for x, y in xy]
     return g
@@ -276,8 +365,9 @@ def points_cells(planner, frame, stamp, cell=0.1, limit=3000):
     import numpy as np
     d = getattr(planner, 'debug', None)
     xy = []
-    if d is not None and len(d['points']):
-        keys = np.unique(np.floor(np.asarray(d['points'])[:, :2] / cell).astype(np.int64), axis=0)[:limit]
+    pts = np.asarray(d['points']).reshape(-1, 2) if d is not None else None
+    if pts is not None and len(pts):
+        keys = np.unique(np.floor(pts / cell).astype(np.int64), axis=0)[:limit]
         xy = [((k[0] + 0.5) * cell, (k[1] + 0.5) * cell) for k in keys]
     return _grid_cells(frame, stamp, xy, cell)
 
