@@ -30,6 +30,8 @@ from sensor_msgs.msg import PointCloud2
 from nav2_msgs.srv import ClearEntireCostmap
 from nav_msgs.msg import OccupancyGrid, GridCells, Odometry
 from action_msgs.msg import GoalStatus
+from lifecycle_msgs.srv import GetState
+from lifecycle_msgs.msg import State
 import numpy as np
 try:
     from src.initial_motion import InitialMotionPlanner, CostmapEscapePlanner
@@ -206,6 +208,21 @@ class Nav2WaypointManager(Node):
 
         self.original_speed = self.declare_parameter('original_speed', 0.56).value
         self._action_client = ActionClient(self, NavigateToPose, 'navigate_to_pose')
+
+        # ゴールを送る前に、ゴールを受け付けるノード (bt_navigator) が active になったかを確かめる.
+        # map -> base_link の TF が出ても Nav2 はまだ残りのノードを起動中のことがあり、そこでゴールを送ると拒否される.
+        # 確かめるのは main_loop (タイマー) の中なので、サービスは待たずに非同期で問い合わせる
+        self.nav2_ready_node = self.declare_parameter("nav2_ready_node", "bt_navigator").value
+        self.nav2_ready_timeout = self.declare_parameter("nav2_ready_timeout", 120.0).value  # [s] 0 以下なら待ち続ける
+        self.goal_reject_retries = self.declare_parameter("goal_reject_retries", 5).value     # 拒否されたら送り直す回数
+        self.goal_retry_interval = self.declare_parameter("goal_retry_interval", 2.0).value  # [s]
+        self._nav2_state_client = self.create_client(GetState, f'/{self.nav2_ready_node}/get_state')
+        self._nav2_active = False
+        self._nav2_state_future = None
+        self._nav2_next_check = 0.0
+        self._nav2_wait_start = None
+        self._goal_pending = False        # ゴールを送って受理・拒否の応答を待っている間
+        self._goal_reject_count = 0
 
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -1117,6 +1134,46 @@ class Nav2WaypointManager(Node):
         self.odom_type_received = True
         self.odometry_switch_type = msg.data
 
+    def nav2_active_check(self):
+        """bt_navigator が active なら True. まだなら状態を非同期で問い合わせて False を返す (待たない)"""
+        if self._nav2_active:
+            return True
+        now = time.monotonic()
+        if self._nav2_wait_start is None:
+            self._nav2_wait_start = now
+            self.get_logger().info(f"Waiting for Nav2 ({self.nav2_ready_node}) to become active before sending goals...")
+        fut = self._nav2_state_future
+        if fut is not None:
+            if not fut.done():
+                return False
+            self._nav2_state_future = None
+            res = fut.result()
+            state = res.current_state if res is not None else None
+            if state is not None and state.id == State.PRIMARY_STATE_ACTIVE:
+                self._nav2_active = True
+                self.get_logger().info(
+                    f"Nav2 ({self.nav2_ready_node}) is active (waited {now - self._nav2_wait_start:.1f} s).")
+                self._nav2_wait_start = None
+                return True
+            self.get_logger().info(
+                f"Nav2 ({self.nav2_ready_node}) is not active yet ({state.label if state is not None else 'no answer'}). Waiting...",
+                throttle_duration_sec=2.0)
+            self._nav2_next_check = now + 0.5
+        if self.nav2_ready_timeout > 0.0 and now - self._nav2_wait_start > self.nav2_ready_timeout:
+            self.get_logger().error(
+                f"Nav2 ({self.nav2_ready_node}) did not become active within {self.nav2_ready_timeout:.0f} s. Shutting down.")
+            self.error_flag.set()
+            self.shutdown_flag.set()
+            return False
+        if now >= self._nav2_next_check:
+            if self._nav2_state_client.service_is_ready():
+                self._nav2_state_future = self._nav2_state_client.call_async(GetState.Request())
+            else:
+                self.get_logger().info(
+                    f"Waiting for /{self.nav2_ready_node}/get_state service...", throttle_duration_sec=2.0)
+                self._nav2_next_check = now + 0.5
+        return False
+
     def send_goal(self, pose_stamped: PoseStamped):
         """Nav2 Action Server に移動目標を送信する"""
         goal_msg = NavigateToPose.Goal()
@@ -1130,18 +1187,29 @@ class Nav2WaypointManager(Node):
              return
 
         self.get_logger().info(f'Sending goal for waypoint {self.current_waypoint_index}...')
-        
+        self._goal_pending = True
         send_goal_future = self._action_client.send_goal_async(goal_msg)
         send_goal_future.add_done_callback(self.goal_response_callback)
 
     def goal_response_callback(self, future):
+        self._goal_pending = False
         self.goal_handle = future.result()
         print(f"Goal accepted: {self.goal_handle.accepted}")
         if not self.goal_handle.accepted:
+            # Nav2 がまだ起動中 (bt_navigator が active でない) などで拒否された. 状態を確かめ直してから送り直す
+            if self._goal_reject_count < self.goal_reject_retries:
+                self._goal_reject_count += 1
+                self.get_logger().warn(
+                    f'Goal was rejected by action server. Retrying in {self.goal_retry_interval:.1f} s '
+                    f'({self._goal_reject_count}/{self.goal_reject_retries}) after checking that Nav2 is active.')
+                self._nav2_active = False
+                self._nav2_next_check = time.monotonic() + self.goal_retry_interval
+                return
             self.get_logger().error('Goal was rejected by action server')
             self.error_flag.set()
             self.shutdown_flag.set() # メインループを終了させる
             return
+        self._goal_reject_count = 0
 
         # 受理の応答を待っている間に /pause_waypoint を受けていた場合は、受理されたゴールをすぐにキャンセルする
         if self.paused:
@@ -1385,7 +1453,10 @@ class Nav2WaypointManager(Node):
 
         # 1. ナビゲーション中でない場合は、次のゴールを送信
         if not self.is_navigating and self.current_waypoint_index < len(self.waypoints):
-            # self.is_navigating は goal_response_callback でゴールが受理されたときに True に設定される
+            # self.is_navigating は goal_response_callback でゴールが受理されたときに True に設定される.
+            # 応答待ちの間は送り直さない. Nav2 (bt_navigator) が active になるまでは送らない
+            if self._goal_pending or not self.nav2_active_check():
+                return
             next_pose = self.waypoints[self.current_waypoint_index]
             self.send_goal(next_pose)
 
