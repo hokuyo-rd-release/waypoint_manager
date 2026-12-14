@@ -213,7 +213,7 @@ class Nav2WaypointManager(Node):
         # map -> base_link の TF が出ても Nav2 はまだ残りのノードを起動中のことがあり、そこでゴールを送ると拒否される.
         # 確かめるのは main_loop (タイマー) の中なので、サービスは待たずに非同期で問い合わせる
         self.nav2_ready_node = self.declare_parameter("nav2_ready_node", "bt_navigator").value
-        self.nav2_ready_timeout = self.declare_parameter("nav2_ready_timeout", 120.0).value  # [s] 0 以下なら待ち続ける
+        self.nav2_ready_timeout = self.declare_parameter("nav2_ready_timeout", 20.0).value  # [s] 0 以下なら待ち続ける
         self.goal_reject_retries = self.declare_parameter("goal_reject_retries", 5).value     # 拒否されたら送り直す回数
         self.goal_retry_interval = self.declare_parameter("goal_retry_interval", 2.0).value  # [s]
         self._nav2_state_client = self.create_client(GetState, f'/{self.nav2_ready_node}/get_state')
@@ -593,7 +593,9 @@ class Nav2WaypointManager(Node):
     def initial_cloud_callback(self, cloud):
         try:
             from sensor_msgs_py import point_cloud2
-            xyz = point_cloud2.read_points_numpy(cloud, field_names=('x', 'y', 'z'), skip_nans=True)
+            # read_points_numpy は全フィールドの型が同じでないと例外になる (hokuyo_cloud2 は FLOAT32 と UINT32 が混在)
+            pts = point_cloud2.read_points(cloud, field_names=('x', 'y', 'z'), skip_nans=True)
+            xyz = np.stack([pts['x'], pts['y'], pts['z']], axis=-1)
         except Exception as e:  # noqa: BLE001
             self.get_logger().warn(f"初期動作: 点群を読めません: {e}", throttle_duration_sec=5.0)
             return
